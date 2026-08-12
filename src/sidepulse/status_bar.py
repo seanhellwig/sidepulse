@@ -2184,13 +2184,15 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         target,
         "toggleClaudeTranscripts:",
     )
-    add_label(content, "Codex", 360, 746, 62, 22)
+    # Labels start at the section header's x and run to the popup edge: 62pt
+    # truncated "opencode" to "opencod".
+    add_label(content, "Codex", 352, 746, 70, 22)
     codex_opener = add_provider_opener_popup(content, "codex", 424, 744, target)
-    add_label(content, "Claude", 360, 718, 62, 22)
+    add_label(content, "Claude", 352, 718, 70, 22)
     claude_opener = add_provider_opener_popup(content, "claude", 424, 716, target)
-    add_label(content, "Grok", 360, 690, 62, 22)
+    add_label(content, "Grok", 352, 690, 70, 22)
     grok_opener = add_provider_opener_popup(content, "grok", 424, 688, target)
-    add_label(content, "opencode", 360, 662, 62, 22)
+    add_label(content, "opencode", 352, 662, 70, 22)
     opencode_opener = add_provider_opener_popup(content, "opencode", 424, 660, target)
 
     add_separator(content, 24, 656, width - 48)
