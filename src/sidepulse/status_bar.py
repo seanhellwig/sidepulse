@@ -82,9 +82,11 @@ from .install import (
     install_claude_hooks,
     install_codex_hooks,
     install_grok_hooks,
+    install_opencode_hooks,
     uninstall_claude_hooks,
     uninstall_codex_hooks,
     uninstall_grok_hooks,
+    uninstall_opencode_hooks,
 )
 from .led_status import (
     AgentLedController,
@@ -106,10 +108,12 @@ from .lid_sleep import (
 )
 from .models import AgentMode, AgentStatus, provider_label
 from .providers import (
+    HOOK_PROVIDERS,
     ProviderConfig,
     detect_claude_config,
     detect_codex_config,
     detect_grok_config,
+    detect_opencode_config,
     detect_log_path,
     default_state_dir,
     parse_log_line,
@@ -218,7 +222,7 @@ def state_for_mode(mode: AgentMode) -> StatusBarState:
 def replay_recent_debug_logs(
     monitor: LiveAgentMonitor,
     *,
-    providers: tuple[str, ...] = ("codex", "claude", "grok"),
+    providers: tuple[str, ...] = HOOK_PROVIDERS,
     max_lines: int = STATUS_BAR_STARTUP_REPLAY_LINES,
 ) -> int:
     replayed = 0
@@ -498,6 +502,14 @@ class StatusBarController(NSObject):
     @objc.IBAction
     def uninstallGrokHooks_(self, _sender):
         self.update_hooks("grok", install=False)
+
+    @objc.IBAction
+    def installOpencodeHooks_(self, _sender):
+        self.update_hooks("opencode", install=True)
+
+    @objc.IBAction
+    def uninstallOpencodeHooks_(self, _sender):
+        self.update_hooks("opencode", install=False)
 
     @objc.IBAction
     def toggleCodexTranscripts_(self, sender):
@@ -814,6 +826,10 @@ class StatusBarController(NSObject):
             hook_status_text(grok),
         )
         set_field_value(
+            self.settings_fields.get("opencode_hook_status"),
+            hook_status_text(detect_opencode_config()),
+        )
+        set_field_value(
             self.settings_fields.get("settings_path"),
             f"Settings: {default_settings_path()}",
         )
@@ -837,7 +853,7 @@ class StatusBarController(NSObject):
             self.settings_buttons.get("battery_power_preview"),
             self.settings.battery_show_on_power_change,
         )
-        for provider in ("codex", "claude", "grok"):
+        for provider in HOOK_PROVIDERS:
             popup = self.settings_fields.get(f"{provider}_session_opener")
             if popup is not None:
                 select_popup_action(
@@ -901,19 +917,23 @@ class StatusBarController(NSObject):
                 result = install_claude_hooks()
             elif provider == "claude":
                 result = uninstall_claude_hooks()
+            elif provider == "opencode" and install:
+                result = install_opencode_hooks()
+            elif provider == "opencode":
+                result = uninstall_opencode_hooks()
             elif install:
                 result = install_grok_hooks()
             else:
                 result = uninstall_grok_hooks()
         except Exception as exc:
-            self.set_settings_message(f"{provider.title()} hooks failed: {exc}")
+            self.set_settings_message(f"{provider_label(provider)} hooks failed: {exc}")
             self.refresh_settings_window()
             return
 
         action = "installed" if install else "removed"
         if not result.changed:
             action = "already installed" if install else "already removed"
-        self.set_settings_message(f"{provider.title()} hooks {action}.")
+        self.set_settings_message(f"{provider_label(provider)} hooks {action}.")
         self.reload_monitor()
         self.refresh_settings_window()
         self.refresh_(None)
@@ -2100,7 +2120,10 @@ def format_byte_count(size: int) -> str:
 
 def build_settings_window(target: StatusBarController) -> NSWindow:
     width = 680
-    height = 980
+    # Grew by 70 for the opencode provider: 42 for its Agent Hooks row and 28
+    # for its Open Sessions With row. Everything from the Debug Log separator
+    # down keeps its original coordinates.
+    height = 1050
     style = (
         NSWindowStyleMaskTitled
         | NSWindowStyleMaskClosable
@@ -2117,30 +2140,35 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     window.center()
     content = window.contentView()
 
-    add_label(content, "Agent Hooks", 24, 932, 200, 24)
-    add_label(content, "Codex", 32, 890, 80, 22)
-    codex_status = add_label(content, "", 112, 890, 270, 22)
-    add_button(content, "Install", 432, 886, 90, 28, target, "installCodexHooks:")
-    add_button(content, "Uninstall", 532, 886, 100, 28, target, "uninstallCodexHooks:")
+    add_label(content, "Agent Hooks", 24, 1002, 200, 24)
+    add_label(content, "Codex", 32, 960, 80, 22)
+    codex_status = add_label(content, "", 112, 960, 270, 22)
+    add_button(content, "Install", 432, 956, 90, 28, target, "installCodexHooks:")
+    add_button(content, "Uninstall", 532, 956, 100, 28, target, "uninstallCodexHooks:")
 
-    add_label(content, "Claude", 32, 848, 80, 22)
-    claude_status = add_label(content, "", 112, 848, 270, 22)
-    add_button(content, "Install", 432, 844, 90, 28, target, "installClaudeHooks:")
-    add_button(content, "Uninstall", 532, 844, 100, 28, target, "uninstallClaudeHooks:")
+    add_label(content, "Claude", 32, 918, 80, 22)
+    claude_status = add_label(content, "", 112, 918, 270, 22)
+    add_button(content, "Install", 432, 914, 90, 28, target, "installClaudeHooks:")
+    add_button(content, "Uninstall", 532, 914, 100, 28, target, "uninstallClaudeHooks:")
 
-    add_label(content, "Grok", 32, 806, 80, 22)
-    grok_status = add_label(content, "", 112, 806, 270, 22)
-    add_button(content, "Install", 432, 802, 90, 28, target, "installGrokHooks:")
-    add_button(content, "Uninstall", 532, 802, 100, 28, target, "uninstallGrokHooks:")
+    add_label(content, "Grok", 32, 876, 80, 22)
+    grok_status = add_label(content, "", 112, 876, 270, 22)
+    add_button(content, "Install", 432, 872, 90, 28, target, "installGrokHooks:")
+    add_button(content, "Uninstall", 532, 872, 100, 28, target, "uninstallGrokHooks:")
 
-    add_separator(content, 24, 776, width - 48)
-    add_label(content, "Transcript Monitoring", 24, 742, 240, 24)
-    add_label(content, "Open Sessions With", 352, 742, 240, 24)
+    add_label(content, "opencode", 32, 834, 80, 22)
+    opencode_status = add_label(content, "", 112, 834, 270, 22)
+    add_button(content, "Install", 432, 830, 90, 28, target, "installOpencodeHooks:")
+    add_button(content, "Uninstall", 532, 830, 100, 28, target, "uninstallOpencodeHooks:")
+
+    add_separator(content, 24, 804, width - 48)
+    add_label(content, "Transcript Monitoring", 24, 770, 240, 24)
+    add_label(content, "Open Sessions With", 352, 770, 240, 24)
     codex_transcripts = add_checkbox(
         content,
         "CLI fallback: Codex transcripts",
         32,
-        708,
+        736,
         260,
         24,
         target,
@@ -2150,18 +2178,20 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         content,
         "CLI fallback: Claude transcripts",
         32,
-        676,
+        704,
         260,
         24,
         target,
         "toggleClaudeTranscripts:",
     )
-    add_label(content, "Codex", 360, 714, 62, 22)
-    codex_opener = add_provider_opener_popup(content, "codex", 424, 712, target)
-    add_label(content, "Claude", 360, 686, 62, 22)
-    claude_opener = add_provider_opener_popup(content, "claude", 424, 684, target)
-    add_label(content, "Grok", 360, 658, 62, 22)
-    grok_opener = add_provider_opener_popup(content, "grok", 424, 658, target)
+    add_label(content, "Codex", 360, 746, 62, 22)
+    codex_opener = add_provider_opener_popup(content, "codex", 424, 744, target)
+    add_label(content, "Claude", 360, 718, 62, 22)
+    claude_opener = add_provider_opener_popup(content, "claude", 424, 716, target)
+    add_label(content, "Grok", 360, 690, 62, 22)
+    grok_opener = add_provider_opener_popup(content, "grok", 424, 688, target)
+    add_label(content, "opencode", 360, 662, 62, 22)
+    opencode_opener = add_provider_opener_popup(content, "opencode", 424, 660, target)
 
     add_separator(content, 24, 656, width - 48)
     add_label(content, "Debug Log", 24, 622, 240, 24)
@@ -2216,10 +2246,12 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         "codex_hook_status": codex_status,
         "claude_hook_status": claude_status,
         "grok_hook_status": grok_status,
+        "opencode_hook_status": opencode_status,
         "debug_log_status": debug_log_status,
         "codex_session_opener": codex_opener,
         "claude_session_opener": claude_opener,
         "grok_session_opener": grok_opener,
+        "opencode_session_opener": opencode_opener,
         "closed_animation_program": closed_program,
         "closed_animation_duration": closed_duration,
         "open_animation_program": open_program,
@@ -2705,7 +2737,7 @@ def provider_icon_for_provider(provider: str):
         if image is not None:
             return image
         return grok_badge_icon()
-    return image_for_symbol("terminal", provider.title() or "Agent")
+    return image_for_symbol("terminal", provider_label(provider) or "Agent")
 
 
 def host_icon_for_origin(origin: str | None):

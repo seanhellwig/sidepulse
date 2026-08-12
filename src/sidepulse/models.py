@@ -158,4 +158,6 @@ def provider_label(provider: str) -> str:
         "codex": "Codex",
         "claude": "Claude",
         "grok": "Grok",
+        # Lowercase is the project's own styling.
+        "opencode": "opencode",
     }.get(provider, provider.title())

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -50,9 +52,12 @@ from sidepulse.install import (
     install_claude_hooks,
     install_codex_hooks,
     install_grok_hooks,
+    install_opencode_hooks,
+    opencode_plugin_source,
     uninstall_claude_hooks,
     uninstall_codex_hooks,
     uninstall_grok_hooks,
+    uninstall_opencode_hooks,
     update_codex_trusted_hashes,
 )
 from sidepulse.keep_awake import KeepAwakeController, status_file_for_target
@@ -75,9 +80,14 @@ from sidepulse.lid_sleep import (
 from sidepulse.models import AgentMode, AgentStatus, AggregateStatus
 from sidepulse.origin import ProcessInfo, origin_from_processes
 from sidepulse.providers import (
+    HOOK_PROVIDERS,
+    OPENCODE_PLUGIN_MARKER,
     detect_grok_config,
+    detect_opencode_config,
     default_log_path,
+    default_opencode_plugin_path,
     default_state_dir,
+    opencode_plugin_hook_command,
     parse_log_line,
 )
 from sidepulse.sd_eject_guard_launch import (
@@ -1773,6 +1783,13 @@ class AgentMonitorTests(unittest.TestCase):
             changed=True,
             backup_path=None,
         )
+        opencode_result = SimpleNamespace(
+            provider="opencode",
+            config_path=Path("/tmp/opencode-plugin.js"),
+            log_path=Path("/tmp/opencode.jsonl"),
+            changed=True,
+            backup_path=None,
+        )
         launch_result = SimpleNamespace(
             plist_path=Path("/tmp/io.sidepulse.agentstatus.plist"),
             changed=True,
@@ -1793,6 +1810,9 @@ class AgentMonitorTests(unittest.TestCase):
             patch.object(cli_module, "install_codex_hooks", return_value=codex_result) as codex,
             patch.object(cli_module, "install_claude_hooks", return_value=claude_result) as claude,
             patch.object(cli_module, "install_grok_hooks", return_value=grok_result) as grok,
+            patch.object(
+                cli_module, "install_opencode_hooks", return_value=opencode_result
+            ) as opencode,
             patch(
                 "sidepulse.sd_eject_guard_launch.install_sd_eject_guard",
                 return_value=guard_result,
@@ -1808,6 +1828,7 @@ class AgentMonitorTests(unittest.TestCase):
         codex.assert_called_once()
         claude.assert_called_once()
         grok.assert_called_once()
+        opencode.assert_called_once()
         guard.assert_called_once_with(scope="auto", dry_run=False)
         launch.assert_called_once_with(start=True)
 
@@ -4635,6 +4656,248 @@ class TerminalAppTests(unittest.TestCase):
             self.assertEqual(load_settings(path).terminal_app, TERMINAL_APPLE)
         with self.assertRaises(ValueError):
             AgentMonitorSettings().with_terminal_app("kitty")
+
+
+class OpencodeProviderTests(unittest.TestCase):
+    def plugin_paths(self, home: Path) -> tuple[Path, Path]:
+        return (
+            home / ".config" / "opencode" / "plugin" / "sidepulse.js",
+            home / "opencode.jsonl",
+        )
+
+    def test_default_plugin_path_is_the_global_opencode_plugin_dir(self) -> None:
+        home = Path("/tmp/fake-home")
+        self.assertEqual(
+            default_opencode_plugin_path(home),
+            home / ".config" / "opencode" / "plugin" / "sidepulse.js",
+        )
+
+    def test_default_plugin_path_follows_xdg_config_home(self) -> None:
+        # opencode itself honors XDG_CONFIG_HOME; installing to a hardcoded
+        # ~/.config would land where opencode never looks.
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": "/tmp/xdg-config"}):
+            self.assertEqual(
+                default_opencode_plugin_path(),
+                Path("/tmp/xdg-config") / "opencode" / "plugin" / "sidepulse.js",
+            )
+
+    def test_opencode_is_a_default_monitor_source(self) -> None:
+        # The file-based monitor backs `agent-monitor status`/`watch`; omitting
+        # opencode here silently drops its events even though hooks write them.
+        settings = AgentMonitorSettings()
+        providers = [source.provider for source in default_sources(settings)]
+        self.assertIn("opencode", providers)
+
+    def test_status_bar_replay_defaults_cover_every_hook_provider(self) -> None:
+        # Startup replay is what restores sessions after a status-bar restart.
+        try:
+            from sidepulse import status_bar
+        except SystemExit as exc:
+            self.skipTest(str(exc))
+
+        signature = inspect.signature(status_bar.replay_recent_debug_logs)
+        self.assertEqual(
+            tuple(signature.parameters["providers"].default), HOOK_PROVIDERS
+        )
+
+    def test_permission_stickiness_clears_on_the_matching_tool_result(self) -> None:
+        # permission.ask and tool.execute.after must agree on tool_input.command,
+        # otherwise Waiting for Input never clears.
+        def record(event_name: str):
+            return parse_log_line(
+                "opencode",
+                json.dumps(
+                    {
+                        "hook_event_name": event_name,
+                        "session_id": "ses_abc123",
+                        "tool_name": "bash",
+                        "tool_input": {"command": "echo hi"},
+                        "logged_at": "2026-08-12T12:00:00Z",
+                    }
+                ),
+            )
+
+        pending: dict[str, set[str]] = {}
+        ask = record("PermissionRequest")
+        collector_module.track_pending_permissions(ask, pending)
+        self.assertEqual(len(pending[ask.status_key]), 1)
+
+        collector_module.track_pending_permissions(record("PostToolUse"), pending)
+        self.assertEqual(pending, {})
+
+    def test_install_writes_marked_plugin_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config, log = self.plugin_paths(Path(tmp))
+
+            first = install_opencode_hooks(log_path=log, config_path=config)
+            self.assertTrue(first.changed)
+            self.assertTrue(config.exists())
+
+            text = config.read_text()
+            self.assertIn(OPENCODE_PLUGIN_MARKER, text)
+            self.assertNotIn("__SIDEPULSE_HOOK_COMMAND__", text)
+
+            command = opencode_plugin_hook_command(text)
+            self.assertIsNotNone(command)
+            self.assertIn("--provider opencode", command)
+            self.assertIn(str(log), command)
+
+            second = install_opencode_hooks(log_path=log, config_path=config)
+            self.assertFalse(second.changed)
+
+    def test_uninstall_removes_generated_plugin_but_keeps_foreign_one(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config, log = self.plugin_paths(Path(tmp))
+            install_opencode_hooks(log_path=log, config_path=config)
+
+            removed = uninstall_opencode_hooks(log_path=log, config_path=config)
+            self.assertTrue(removed.changed)
+            self.assertFalse(config.exists())
+
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text("export const Mine = async () => ({})\n")
+            untouched = uninstall_opencode_hooks(log_path=log, config_path=config)
+            self.assertFalse(untouched.changed)
+            self.assertTrue(config.exists())
+
+    def test_detect_reports_installed_hooks_and_configured_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config, log = self.plugin_paths(home)
+
+            self.assertFalse(detect_opencode_config(home).exists)
+
+            install_opencode_hooks(log_path=log, config_path=config)
+            detected = detect_opencode_config(home)
+            self.assertTrue(detected.exists)
+            self.assertTrue(detected.hooks_enabled)
+            self.assertIn("PermissionRequest", detected.hook_events)
+            self.assertEqual(detected.log_paths, (log,))
+
+    def test_detect_does_not_claim_a_hand_written_plugin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config, _ = self.plugin_paths(home)
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text("export const Mine = async () => ({})\n")
+
+            detected = detect_opencode_config(home)
+            self.assertTrue(detected.exists)
+            self.assertFalse(detected.hooks_enabled)
+
+    def test_plugin_only_forwards_terminal_bus_events(self) -> None:
+        # High-frequency bus events such as message.part.updated arrive once per
+        # streamed token, so the forwarded set has to stay narrow: anything in
+        # it spawns a hook process.
+        source = opencode_plugin_source(Path("/tmp/opencode.jsonl"))
+        match = re.search(r"FORWARDED_BUS_EVENTS = new Set\((\[[^\]]*\])\)", source)
+        self.assertIsNotNone(match)
+        self.assertEqual(
+            set(json.loads(match.group(1))),
+            {"session.idle", "session.error", "session.compacted"},
+        )
+
+    def test_tool_payload_parses_into_a_hook_event(self) -> None:
+        record = parse_log_line(
+            "opencode",
+            json.dumps(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "ses_abc123",
+                    "cwd": "/tmp/project",
+                    "tool_name": "bash",
+                    "tool_input": {"command": "ls"},
+                    "logged_at": "2026-08-12T12:00:00Z",
+                }
+            ),
+        )
+
+        self.assertIsNotNone(record)
+        self.assertEqual(record.provider, "opencode")
+        self.assertEqual(record.event_name, "PreToolUse")
+        self.assertEqual(record.session_id, "ses_abc123")
+        self.assertEqual(record.cwd, "/tmp/project")
+        self.assertEqual(record.tool_name, "bash")
+        self.assertEqual(
+            collector_module.mode_for_event(record), AgentMode.TOOL_RUNNING
+        )
+
+    def test_permission_request_waits_for_input(self) -> None:
+        record = parse_log_line(
+            "opencode",
+            json.dumps(
+                {
+                    "hook_event_name": "PermissionRequest",
+                    "session_id": "ses_abc123",
+                    "tool_name": "bash",
+                    "tool_input": {"command": "rm -rf build"},
+                    "logged_at": "2026-08-12T12:00:00Z",
+                }
+            ),
+        )
+
+        self.assertEqual(
+            collector_module.mode_for_event(record), AgentMode.WAITING_FOR_INPUT
+        )
+
+    def test_stop_is_completed_but_honors_the_ask_marker(self) -> None:
+        def stop_record(message: str):
+            return parse_log_line(
+                "opencode",
+                json.dumps(
+                    {
+                        "hook_event_name": "Stop",
+                        "session_id": "ses_abc123",
+                        "last_assistant_message": message,
+                        "logged_at": "2026-08-12T12:00:00Z",
+                    }
+                ),
+            )
+
+        self.assertEqual(
+            collector_module.mode_for_event(stop_record("All done.")),
+            AgentMode.COMPLETED,
+        )
+        self.assertEqual(
+            collector_module.mode_for_event(
+                stop_record("Ready to deploy.\n<!-- sidepulse:ask -->")
+            ),
+            AgentMode.WAITING_FOR_INPUT,
+        )
+
+    def test_session_error_is_blocked(self) -> None:
+        record = parse_log_line(
+            "opencode",
+            json.dumps(
+                {
+                    "hook_event_name": "StopFailure",
+                    "session_id": "ses_abc123",
+                    "message": "ProviderAuthError",
+                    "logged_at": "2026-08-12T12:00:00Z",
+                }
+            ),
+        )
+
+        self.assertEqual(
+            collector_module.mode_for_event(record), AgentMode.BLOCKED_ERROR
+        )
+
+    def test_resume_command_uses_the_session_flag(self) -> None:
+        status = AgentStatus(
+            provider="opencode",
+            agent_id="opencode:session:ses_abc123",
+            display_name="opencode",
+            mode=AgentMode.WAITING_FOR_INPUT,
+            updated_at=datetime.now(timezone.utc),
+            event_name="PermissionRequest",
+            session_id="ses_abc123",
+            cwd="/tmp/project",
+        )
+
+        self.assertEqual(
+            session_resume_command(status),
+            "cd /tmp/project && opencode --session ses_abc123",
+        )
 
 
 if __name__ == "__main__":

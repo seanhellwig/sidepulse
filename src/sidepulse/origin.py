@@ -128,6 +128,8 @@ def origin_from_processes(
             return surface_origin(provider, "cli", "process:claude")
         if provider == "grok" and basename == "grok":
             return surface_origin(provider, "cli", "process:grok")
+        if provider == "opencode" and basename == "opencode":
+            return surface_origin(provider, "cli", "process:opencode")
 
     return None
 
@@ -152,6 +154,10 @@ def surface_origin(provider: str, surface: str, source: str) -> AgentOrigin:
         ("grok", "cursor"): "Grok in Cursor",
         ("grok", "windsurf"): "Grok in Windsurf",
         ("grok", "transcript"): "Grok Transcript",
+        ("opencode", "cli"): "opencode CLI",
+        ("opencode", "vscode"): "opencode in VS Code",
+        ("opencode", "cursor"): "opencode in Cursor",
+        ("opencode", "windsurf"): "opencode in Windsurf",
     }
     label = labels.get((provider, surface), provider_label(provider))
     return AgentOrigin(
