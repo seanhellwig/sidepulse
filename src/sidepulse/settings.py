@@ -9,6 +9,7 @@ from typing import Any
 
 from .battery import DEFAULT_POWER_CHANGE_PREVIEW_SECONDS
 from .session_actions import SESSION_OPEN_CHOICES
+from .terminal_apps import DEFAULT_TERMINAL_APP, normalize_terminal_app
 
 
 LED_DISPLAY_AGENT = "agent"
@@ -107,6 +108,7 @@ class AgentMonitorSettings:
     battery_show_on_power_change: bool = True
     battery_power_change_preview_seconds: float = DEFAULT_POWER_CHANGE_PREVIEW_SECONDS
     session_open_preferences: dict[str, str] = field(default_factory=dict)
+    terminal_app: str = DEFAULT_TERMINAL_APP
     setup_screen_completed: bool = False
 
     def transcript_enabled(self, provider: str) -> bool:
@@ -283,6 +285,12 @@ class AgentMonitorSettings:
         preferences[provider_key] = action
         return replace(self, session_open_preferences=preferences)
 
+    def with_terminal_app(self, app: str) -> "AgentMonitorSettings":
+        normalized = normalize_terminal_app(app)
+        if normalized is None:
+            raise ValueError(f"Unknown terminal app: {app}")
+        return replace(self, terminal_app=normalized)
+
     def with_battery_full_charge_watts(self, watts: float | None) -> "AgentMonitorSettings":
         if watts is not None and watts <= 0:
             watts = None
@@ -362,6 +370,7 @@ class AgentMonitorSettings:
                 "power_change_preview_seconds": self.battery_power_change_preview_seconds,
             },
             "session_open_preferences": dict(sorted(self.session_open_preferences.items())),
+            "terminal_app": self.terminal_app,
             "setup_screen_completed": self.setup_screen_completed,
         }
 
@@ -437,6 +446,7 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
             DEFAULT_POWER_CHANGE_PREVIEW_SECONDS,
         ),
         session_open_preferences=_session_open_preferences(data.get("session_open_preferences")),
+        terminal_app=normalize_terminal_app(data.get("terminal_app")) or DEFAULT_TERMINAL_APP,
         setup_screen_completed=_bool_setting(data.get("setup_screen_completed"), False),
     )
 

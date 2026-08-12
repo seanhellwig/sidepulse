@@ -45,6 +45,12 @@ python3 -m venv "$VENV_DIR"
 /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $VERSION" "$APP_PATH/Contents/Info.plist" 2>/dev/null || \
     /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$APP_PATH/Contents/Info.plist"
 
+# Required for the automation prompt shown when opening a session in Terminal
+# or Ghostty; without it macOS denies the Apple Event instead of asking.
+AE_USAGE="SidePulse opens agent sessions in your terminal app."
+/usr/libexec/PlistBuddy -c "Add :NSAppleEventsUsageDescription string $AE_USAGE" "$APP_PATH/Contents/Info.plist" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Set :NSAppleEventsUsageDescription $AE_USAGE" "$APP_PATH/Contents/Info.plist"
+
 if [ -n "$APP_SIGN_IDENTITY" ]; then
     codesign --force --deep --options runtime --timestamp \
         --entitlements "$ROOT_DIR/packaging/entitlements.plist" \

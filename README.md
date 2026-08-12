@@ -440,6 +440,13 @@ checkboxes control the file-based CLI/debug fallback; the status-bar app gets
 live updates from the local hook event socket. Settings are stored at
 `${XDG_CONFIG_HOME:-~/.config}/sidepulse/agent-monitor/settings.json`.
 
+The `Terminal App` menu section chooses which terminal emulator `Resume in
+Terminal` and the one-time sleep-helper setup open. macOS Terminal is the
+default; Ghostty is listed when `Ghostty.app` is installed. The choice is
+stored as `terminal_app` in `settings.json` and can be overridden per launch
+with the `SIDEPULSE_TERMINAL_APP` environment variable. An app that is not
+installed falls back to Terminal.
+
 Settings can export the hook decision log as CSV or HTML. This log lives at
 `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/event-status.jsonl`
 and shows the path from provider hook event to interpreted SidePulse status.
