@@ -122,6 +122,18 @@ from sidepulse.status_bar_launch import (
     install_launch_agent,
     launch_agent_installed,
 )
+from sidepulse.terminal_apps import (
+    TERMINAL_APP_ENV_VAR,
+    TERMINAL_APPLE,
+    TERMINAL_GHOSTTY,
+    installed_terminal_apps,
+    normalize_terminal_app,
+    open_script_in_terminal,
+    resolve_terminal_app,
+    terminal_app_installed,
+    terminal_app_label,
+    terminal_applescript,
+)
 
 
 class FakeProcess:
@@ -1153,7 +1165,7 @@ class AgentMonitorTests(unittest.TestCase):
             state_dir = Path(tmp)
             with (
                 patch("sidepulse.status_bar.default_state_dir", return_value=state_dir),
-                patch("sidepulse.status_bar.subprocess.Popen") as popen,
+                patch("sidepulse.terminal_apps.subprocess.Popen") as popen,
             ):
                 script = status_bar.open_terminal_setup_command("echo hello")
 
@@ -1198,7 +1210,8 @@ class AgentMonitorTests(unittest.TestCase):
             )
 
         open_terminal.assert_called_once_with(
-            "cd /Users/pero/pgit/sdstatus_bitbang && claude --resume 1ca4348e-2aec-4147-9e81-d7d56364d257"
+            "cd /Users/pero/pgit/sdstatus_bitbang && claude --resume 1ca4348e-2aec-4147-9e81-d7d56364d257",
+            app=TERMINAL_APPLE,
         )
         self.assertEqual(
             fake.settings.session_open_action("claude", "Claude in VS Code"),
@@ -4474,6 +4487,139 @@ team id YOUR_TEAM_ID, push key '/path/to/AuthKey_YOUR_KEY_ID.p8'
                 "vscode://anthropic.claude-code/open?session=1ca4348e-2aec-4147-9e81-d7d56364d257",
             ),
         )
+
+
+class TerminalAppTests(unittest.TestCase):
+    def test_normalize_accepts_aliases_and_rejects_unknown(self) -> None:
+        self.assertEqual(normalize_terminal_app("Ghostty"), TERMINAL_GHOSTTY)
+        self.assertEqual(normalize_terminal_app(" Ghostty.app "), TERMINAL_GHOSTTY)
+        self.assertEqual(normalize_terminal_app("Apple Terminal"), TERMINAL_APPLE)
+        self.assertIsNone(normalize_terminal_app("kitty"))
+        self.assertIsNone(normalize_terminal_app(None))
+
+    def test_terminal_applescript_uses_do_script(self) -> None:
+        script = terminal_applescript("echo hi", TERMINAL_APPLE)
+        self.assertIn('tell application "Terminal"', script)
+        self.assertIn('do script "echo hi"', script)
+
+    def test_ghostty_applescript_types_command_into_new_window(self) -> None:
+        if not terminal_app_installed(TERMINAL_GHOSTTY):
+            self.skipTest("Ghostty is not installed")
+        script = terminal_applescript("echo hi", TERMINAL_GHOSTTY)
+        self.assertIn('tell application "Ghostty"', script)
+        self.assertIn('new window with configuration {initial input:"echo hi" & return}', script)
+
+    def test_applescript_escapes_quotes_and_backslashes(self) -> None:
+        script = terminal_applescript('cd "/tmp/a b" && run \\x', TERMINAL_APPLE)
+        self.assertIn('do script "cd \\"/tmp/a b\\" && run \\\\x"', script)
+
+    def test_resolve_prefers_env_over_setting(self) -> None:
+        if not terminal_app_installed(TERMINAL_GHOSTTY):
+            self.skipTest("Ghostty is not installed")
+        self.assertEqual(
+            resolve_terminal_app(TERMINAL_APPLE, {TERMINAL_APP_ENV_VAR: "ghostty"}),
+            TERMINAL_GHOSTTY,
+        )
+        self.assertEqual(resolve_terminal_app(TERMINAL_GHOSTTY, {}), TERMINAL_GHOSTTY)
+
+    def test_resolve_falls_back_when_app_is_missing(self) -> None:
+        with patch("sidepulse.terminal_apps.terminal_app_installed", return_value=False):
+            self.assertEqual(resolve_terminal_app(TERMINAL_GHOSTTY, {}), TERMINAL_APPLE)
+
+    def test_resolve_ignores_unknown_values(self) -> None:
+        self.assertEqual(resolve_terminal_app("kitty", {}), TERMINAL_APPLE)
+        self.assertEqual(
+            resolve_terminal_app(TERMINAL_APPLE, {TERMINAL_APP_ENV_VAR: "kitty"}),
+            TERMINAL_APPLE,
+        )
+
+    def test_installed_apps_always_include_terminal(self) -> None:
+        self.assertIn(TERMINAL_APPLE, installed_terminal_apps())
+
+    def test_labels(self) -> None:
+        self.assertEqual(terminal_app_label(TERMINAL_GHOSTTY), "Ghostty")
+        self.assertEqual(terminal_app_label(None), "Terminal")
+
+    def test_script_file_opens_as_document_for_terminal(self) -> None:
+        with patch("sidepulse.terminal_apps.subprocess.Popen") as popen:
+            open_script_in_terminal(Path("/tmp/setup.command"), TERMINAL_APPLE)
+        self.assertEqual(popen.call_args.args[0], ["/usr/bin/open", "/tmp/setup.command"])
+
+    def test_script_file_runs_as_command_for_ghostty(self) -> None:
+        if not terminal_app_installed(TERMINAL_GHOSTTY):
+            self.skipTest("Ghostty is not installed")
+        with patch("sidepulse.terminal_apps.subprocess.Popen") as popen:
+            open_script_in_terminal(Path("/tmp/a b/setup.command"), TERMINAL_GHOSTTY)
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv[0], "/usr/bin/osascript")
+        self.assertIn('tell application "Ghostty"', argv[2])
+        self.assertIn("'/tmp/a b/setup.command'", argv[2])
+
+    def test_controller_saves_terminal_app_choice(self) -> None:
+        try:
+            from sidepulse import status_bar
+        except SystemExit as exc:
+            self.skipTest(str(exc))
+
+        fake = SimpleNamespace(
+            settings=AgentMonitorSettings(),
+            set_settings_message=lambda message: None,
+        )
+        with patch("sidepulse.status_bar.save_settings") as save:
+            status_bar.StatusBarController.set_terminal_app(fake, TERMINAL_GHOSTTY)
+        self.assertEqual(fake.settings.terminal_app, TERMINAL_GHOSTTY)
+        save.assert_called_once_with(fake.settings)
+
+    def test_controller_ignores_unknown_terminal_app(self) -> None:
+        try:
+            from sidepulse import status_bar
+        except SystemExit as exc:
+            self.skipTest(str(exc))
+
+        fake = SimpleNamespace(
+            settings=AgentMonitorSettings(),
+            set_settings_message=lambda message: None,
+        )
+        with patch("sidepulse.status_bar.save_settings") as save:
+            status_bar.StatusBarController.set_terminal_app(fake, "kitty")
+        self.assertEqual(fake.settings.terminal_app, TERMINAL_APPLE)
+        save.assert_not_called()
+
+    def test_menu_item_marks_the_selected_terminal(self) -> None:
+        try:
+            from sidepulse import status_bar
+        except SystemExit as exc:
+            self.skipTest(str(exc))
+
+        if not terminal_app_installed(TERMINAL_GHOSTTY):
+            self.skipTest("Ghostty is not installed")
+
+        fake = SimpleNamespace(settings=AgentMonitorSettings().with_terminal_app(TERMINAL_GHOSTTY))
+        item = status_bar.build_terminal_app_menu_item(fake)
+        submenu = item.submenu()
+        rows = {
+            submenu.itemAtIndex_(index).title(): submenu.itemAtIndex_(index).state()
+            for index in range(submenu.numberOfItems())
+        }
+        self.assertEqual(item.title(), "Terminal App: Ghostty")
+        self.assertEqual(rows, {"Terminal": 0, "Ghostty": 1})
+
+    def test_settings_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            settings = AgentMonitorSettings().with_terminal_app("Ghostty")
+            self.assertEqual(settings.terminal_app, TERMINAL_GHOSTTY)
+            save_settings(settings, path)
+            self.assertEqual(load_settings(path).terminal_app, TERMINAL_GHOSTTY)
+
+    def test_settings_default_and_invalid_values(self) -> None:
+        self.assertEqual(AgentMonitorSettings().terminal_app, TERMINAL_APPLE)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text(json.dumps({"terminal_app": "kitty"}))
+            self.assertEqual(load_settings(path).terminal_app, TERMINAL_APPLE)
+        with self.assertRaises(ValueError):
+            AgentMonitorSettings().with_terminal_app("kitty")
 
 
 if __name__ == "__main__":

@@ -146,6 +146,14 @@ from .settings import (
     save_settings,
 )
 from .status_bar_launch import install_launch_agent, launch_agent_installed
+from .terminal_apps import (
+    installed_terminal_apps,
+    normalize_terminal_app,
+    open_command_in_terminal,
+    open_script_in_terminal,
+    resolve_terminal_app,
+    terminal_app_label,
+)
 
 
 @dataclass(frozen=True)
@@ -365,7 +373,7 @@ class StatusBarController(NSObject):
     def resumeSession_(self, sender):
         command = sender.representedObject()
         if command:
-            open_terminal_command(str(command))
+            open_terminal_command(str(command), app=self.settings.terminal_app)
 
     @objc.IBAction
     def openSession_(self, sender):
@@ -442,6 +450,10 @@ class StatusBarController(NSObject):
     @objc.IBAction
     def setClosedLidAwakePolicy_(self, sender):
         self.set_closed_lid_awake_policy(sender.representedObject())
+
+    @objc.IBAction
+    def setTerminalApp_(self, sender):
+        self.set_terminal_app(sender.representedObject())
 
     @objc.IBAction
     def openSettings_(self, _sender):
@@ -718,7 +730,10 @@ class StatusBarController(NSObject):
 
         if checkbox_is_on(self.setup_buttons.get("sleep_helper")) and not sleep_helper_installed():
             try:
-                path = open_terminal_setup_command(sleep_helper_install_command())
+                path = open_terminal_setup_command(
+                    sleep_helper_install_command(),
+                    app=self.settings.terminal_app,
+                )
                 messages.append(f"Sleep prevention installer opened: {path}")
                 opened_sleep_installer = True
             except Exception as exc:
@@ -731,7 +746,8 @@ class StatusBarController(NSObject):
             return
 
         if opened_sleep_installer:
-            message = "Finish the Terminal setup, then click Set Up again."
+            terminal_name = terminal_app_label(self.settings.terminal_app)
+            message = f"Finish the {terminal_name} setup, then click Set Up again."
             set_field_value(self.setup_fields.get("message"), message)
             log_status_bar(f"setup waiting: {message}")
             self.refresh_setup_window()
@@ -1051,6 +1067,21 @@ class StatusBarController(NSObject):
         self.refresh_settings_window()
         self.refresh_(None)
 
+    def set_terminal_app(self, app: str | None) -> None:
+        if normalize_terminal_app(app) is None:
+            return
+        try:
+            self.settings = self.settings.with_terminal_app(str(app))
+            save_settings(self.settings)
+        except Exception as exc:
+            self.set_settings_message(f"Could not save terminal app: {exc}")
+            self.settings = load_settings()
+            return
+
+        self.set_settings_message(
+            f"Sessions open in {terminal_app_label(self.settings.terminal_app)}."
+        )
+
     def lid_animation_from_fields(self, kind: str) -> LedAnimationSetting | None:
         program_field = self.settings_fields.get(f"{kind}_animation_program")
         duration_field = self.settings_fields.get(f"{kind}_animation_duration")
@@ -1165,7 +1196,7 @@ class StatusBarController(NSObject):
         if kind == "url":
             open_url(value)
         elif kind == "terminal":
-            open_terminal_command(value)
+            open_terminal_command(value, app=self.settings.terminal_app)
         else:
             self.set_settings_message(f"Unknown open action for {status.display_name}.")
             return
@@ -1822,6 +1853,9 @@ def build_menu(snapshot, state: StatusBarState, target: StatusBarController) -> 
         menu.addItem_(disabled_menu_item(f"Sleep warning: {target.closed_lid_awake.last_error}"))
 
     menu.addItem_(NSMenuItem.separatorItem())
+    menu.addItem_(build_terminal_app_menu_item(target))
+
+    menu.addItem_(NSMenuItem.separatorItem())
     setup = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
         "Setup...",
         "openSetup:",
@@ -1847,6 +1881,28 @@ def build_menu(snapshot, state: StatusBarState, target: StatusBarController) -> 
     menu.addItem_(quit_item)
 
     return menu
+
+
+def build_terminal_app_menu_item(target: StatusBarController) -> NSMenuItem:
+    selected = resolve_terminal_app(target.settings.terminal_app)
+    item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        f"Terminal App: {terminal_app_label(selected)}",
+        None,
+        "",
+    )
+    submenu = NSMenu.alloc().init()
+    for app in installed_terminal_apps():
+        choice = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            terminal_app_label(app),
+            "setTerminalApp:",
+            "",
+        )
+        choice.setTarget_(target)
+        choice.setRepresentedObject_(app)
+        choice.setState_(1 if app == selected else 0)
+        submenu.addItem_(choice)
+    item.setSubmenu_(submenu)
+    return item
 
 
 def build_closed_lid_awake_policy_item(policy: str, target: StatusBarController) -> NSMenuItem:
@@ -2349,7 +2405,12 @@ def should_show_setup_window(settings) -> bool:
     return not getattr(settings, "setup_screen_completed", False)
 
 
-def open_terminal_setup_command(command: str, *, filename: str = "install-sleep-helper.command") -> Path:
+def open_terminal_setup_command(
+    command: str,
+    *,
+    filename: str = "install-sleep-helper.command",
+    app: str | None = None,
+) -> Path:
     state_dir = default_state_dir()
     state_dir.mkdir(parents=True, exist_ok=True)
     script_path = state_dir / filename
@@ -2376,11 +2437,7 @@ def open_terminal_setup_command(command: str, *, filename: str = "install-sleep-
     )
     script_path.write_text(script, encoding="utf-8")
     script_path.chmod(0o700)
-    subprocess.Popen(
-        ["/usr/bin/open", str(script_path)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    open_script_in_terminal(script_path, app)
     return script_path
 
 
@@ -2960,24 +3017,8 @@ def open_url(url: str) -> None:
         NSWorkspace.sharedWorkspace().openURL_(ns_url)
 
 
-def open_terminal_command(command: str) -> None:
-    script = "\n".join(
-        [
-            'tell application "Terminal"',
-            "  activate",
-            f"  do script {applescript_quote(command)}",
-            "end tell",
-        ]
-    )
-    subprocess.Popen(
-        ["/usr/bin/osascript", "-e", script],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-
-def applescript_quote(value: str) -> str:
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+def open_terminal_command(command: str, app: str | None = None) -> None:
+    open_command_in_terminal(command, app)
 
 
 def run_status_bar() -> None:
