@@ -164,10 +164,14 @@ def open_script_in_terminal(script_path: Path, app: str | None = None) -> None:
     """Run an executable script in the chosen terminal."""
     resolved = resolve_terminal_app(app)
     if terminal_app(resolved).runs_command_files:
-        subprocess.Popen(
-            ["/usr/bin/open", str(script_path)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        # Pin the app rather than letting LaunchServices pick the `.command`
+        # handler: a handler that opens the file without running it (Ghostty
+        # does exactly that) would leave setup silently unfinished.
+        bundle = terminal_app_bundle_path(resolved)
+        argv = ["/usr/bin/open"]
+        if bundle is not None:
+            argv += ["-a", str(bundle)]
+        argv.append(str(script_path))
+        subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return
     open_command_in_terminal(shlex.quote(str(script_path)), resolved)

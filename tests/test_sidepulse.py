@@ -4540,8 +4540,23 @@ class TerminalAppTests(unittest.TestCase):
         self.assertEqual(terminal_app_label(TERMINAL_GHOSTTY), "Ghostty")
         self.assertEqual(terminal_app_label(None), "Terminal")
 
-    def test_script_file_opens_as_document_for_terminal(self) -> None:
-        with patch("sidepulse.terminal_apps.subprocess.Popen") as popen:
+    def test_script_file_opens_in_the_selected_terminal(self) -> None:
+        bundle = Path("/System/Applications/Utilities/Terminal.app")
+        with (
+            patch("sidepulse.terminal_apps.terminal_app_bundle_path", return_value=bundle),
+            patch("sidepulse.terminal_apps.subprocess.Popen") as popen,
+        ):
+            open_script_in_terminal(Path("/tmp/setup.command"), TERMINAL_APPLE)
+        self.assertEqual(
+            popen.call_args.args[0],
+            ["/usr/bin/open", "-a", str(bundle), "/tmp/setup.command"],
+        )
+
+    def test_script_file_falls_back_to_the_default_handler(self) -> None:
+        with (
+            patch("sidepulse.terminal_apps.terminal_app_bundle_path", return_value=None),
+            patch("sidepulse.terminal_apps.subprocess.Popen") as popen,
+        ):
             open_script_in_terminal(Path("/tmp/setup.command"), TERMINAL_APPLE)
         self.assertEqual(popen.call_args.args[0], ["/usr/bin/open", "/tmp/setup.command"])
 
