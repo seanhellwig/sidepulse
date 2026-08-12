@@ -30,6 +30,13 @@ The resulting installer is written to `dist/`. On installation it places the
 app in `/Applications`, links the `sidepulse` command into `/usr/local/bin`,
 and configures hooks and per-user LaunchAgents for the logged-in user.
 
-For local packaging verification when release certificates are unavailable,
-run `ALLOW_UNSIGNED=1 ./packaging/build_macos_pkg.sh`. That output is explicitly
-not suitable for distribution and cannot be notarized.
+For local packaging verification when release certificates are unavailable:
+
+```sh
+./packaging/build_unsigned.sh
+```
+
+That output is explicitly not suitable for distribution and cannot be
+notarized. The wrapper clears any signing identities in the environment, so an
+unsigned build stays unsigned; it is equivalent to
+`ALLOW_UNSIGNED=1 ./packaging/build_macos_pkg.sh` with no identities set.
