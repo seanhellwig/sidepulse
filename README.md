@@ -86,8 +86,9 @@ SidePulse Pro and SidePulse Dot.
 
 #### AI Agent Monitoring
 
-SidePulse can monitor AI agents such as Codex, Claude, and Grok through hooks, then
-translate the current agent state into a small, glanceable LED status.
+SidePulse can monitor AI agents such as Codex, Claude, Grok, and opencode
+through hooks, then translate the current agent state into a small, glanceable
+LED status.
 
 Agent status modes:
 
@@ -147,6 +148,16 @@ The monitor currently supports:
 | Codex | `~/.codex/config.toml` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/codex.jsonl` |
 | Claude | `~/.claude/settings.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/claude.jsonl` |
 | Grok | `~/.grok/hooks/sidepulse.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/grok.jsonl` |
+| opencode | `~/.config/opencode/plugin/sidepulse.js` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/opencode.jsonl` |
+
+opencode has no shell-hook mechanism, so `sidepulse setup opencode` installs a
+small generated JavaScript plugin instead of editing a config file. The plugin
+translates opencode's hooks and bus events into the same provider-neutral event
+names the other providers emit, then invokes the same Python hook entry point.
+It only forwards turn-level events, so a streamed response costs a handful of
+events rather than one per token. The file is regenerated on every install and
+removed by `sidepulse agent-monitor uninstall opencode`; a hand-written plugin
+at that path is left alone.
 
 #### Local reply classifier (Apple Silicon)
 
@@ -211,11 +222,12 @@ Set up this Mac explicitly after package install:
 sidepulse setup
 ```
 
-`sidepulse setup` installs or refreshes Codex, Claude, and Grok hooks, installs
+`sidepulse setup` installs or refreshes Codex, Claude, Grok, and opencode hooks, installs
 SidePulse Pro Eject Prevention, writes the status-bar LaunchAgent, starts both helpers
 immediately, and enables them at login. This is intentionally an explicit
 command instead of a `pip install` side effect. To set up only one provider, use
-`sidepulse setup codex`, `sidepulse setup claude`, or `sidepulse setup grok`.
+`sidepulse setup codex`, `sidepulse setup claude`, `sidepulse setup grok`, or
+`sidepulse setup opencode`.
 To skip the status-bar app but still install hooks and SidePulse Pro Eject Prevention, use
 `sidepulse setup --no-status-bar`.
 
@@ -272,6 +284,7 @@ sidepulse agent-monitor install
 sidepulse agent-monitor install codex
 sidepulse agent-monitor install claude
 sidepulse agent-monitor install grok
+sidepulse agent-monitor install opencode
 ```
 
 Each hook invokes a small, standard-library-only Python entry point. It writes
@@ -338,7 +351,7 @@ Codex `PermissionRequest` events are treated as Ask and remain sticky until the
 matching tool command finishes. This prevents unrelated same-session activity
 from hiding an approval prompt that is still waiting on the user.
 
-For Codex, Claude, or Grok projects that should report this reliably, add
+For Codex, Claude, Grok, or opencode projects that should report this reliably, add
 guidance like this to the relevant agent instructions:
 
 ```text
@@ -373,6 +386,7 @@ sidepulse agent-monitor uninstall
 sidepulse agent-monitor uninstall codex
 sidepulse agent-monitor uninstall claude
 sidepulse agent-monitor uninstall grok
+sidepulse agent-monitor uninstall opencode
 ```
 
 Install and start the macOS status-bar app:
@@ -435,7 +449,7 @@ firmware/websim `sdled.wasm` engine, then AppKit only draws the returned RGB
 frames.
 
 Open `Settings...` from the dropdown to manage agent integrations. The settings
-window can install or uninstall Codex, Claude, and Grok hooks. The transcript
+window can install or uninstall Codex, Claude, Grok, and opencode hooks. The transcript
 checkboxes control the file-based CLI/debug fallback; the status-bar app gets
 live updates from the local hook event socket. Settings are stored at
 `${XDG_CONFIG_HOME:-~/.config}/sidepulse/agent-monitor/settings.json`.

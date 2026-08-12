@@ -61,8 +61,25 @@ GROK_EVENTS = (
     "SessionEnd",
 )
 
-HOOK_PROVIDERS = ("codex", "claude", "grok")
-KNOWN_EVENTS = tuple(dict.fromkeys(CODEX_EVENTS + CLAUDE_EVENTS + GROK_EVENTS))
+OPENCODE_EVENTS = (
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PermissionRequest",
+    "PostCompact",
+    "Stop",
+    "StopFailure",
+)
+
+HOOK_PROVIDERS = ("codex", "claude", "grok", "opencode")
+KNOWN_EVENTS = tuple(
+    dict.fromkeys(CODEX_EVENTS + CLAUDE_EVENTS + GROK_EVENTS + OPENCODE_EVENTS)
+)
+
+# Written verbatim into the generated plugin so uninstall can tell a SidePulse
+# plugin apart from one the user wrote by hand.
+OPENCODE_PLUGIN_MARKER = "sidepulse-managed-plugin"
 
 
 @dataclass(frozen=True)
@@ -101,7 +118,12 @@ def default_log_path(provider: str, home: Path | None = None) -> Path:
 
 
 def detect_provider_configs(home: Path | None = None) -> list[ProviderConfig]:
-    return [detect_codex_config(home), detect_claude_config(home), detect_grok_config(home)]
+    return [
+        detect_codex_config(home),
+        detect_claude_config(home),
+        detect_grok_config(home),
+        detect_opencode_config(home),
+    ]
 
 
 def detect_codex_config(home: Path | None = None) -> ProviderConfig:
@@ -243,6 +265,68 @@ def detect_grok_config(home: Path | None = None) -> ProviderConfig:
     )
 
 
+def default_opencode_config_dir(home: Path | None = None) -> Path:
+    # opencode honors XDG_CONFIG_HOME, so installing to a hardcoded ~/.config
+    # would put the plugin somewhere opencode never looks.
+    if home is None:
+        xdg_config_home = os.environ.get("XDG_CONFIG_HOME")
+        if xdg_config_home:
+            return Path(xdg_config_home).expanduser() / "opencode"
+
+    base = home or Path.home()
+    return base / ".config" / "opencode"
+
+
+def default_opencode_plugin_path(home: Path | None = None) -> Path:
+    return default_opencode_config_dir(home) / "plugin" / "sidepulse.js"
+
+
+def opencode_plugin_hook_command(text: str) -> str | None:
+    """Recover the hook command embedded in a generated opencode plugin."""
+    match = re.search(r"^const HOOK_COMMAND = (.+)$", text, re.MULTILINE)
+    if not match:
+        return None
+    try:
+        command = json.loads(match.group(1).rstrip(";"))
+    except json.JSONDecodeError:
+        return None
+    return command if isinstance(command, str) else None
+
+
+def detect_opencode_config(home: Path | None = None) -> ProviderConfig:
+    config_path = default_opencode_plugin_path(home)
+    if not config_path.exists():
+        return ProviderConfig("opencode", config_path, False, False, (), ())
+
+    try:
+        text = config_path.read_text()
+    except OSError:
+        return ProviderConfig("opencode", config_path, True, False, (), ())
+
+    # A plugin file the user wrote themselves is left alone and reported as
+    # present-but-not-managed rather than as installed hooks.
+    if OPENCODE_PLUGIN_MARKER not in text:
+        return ProviderConfig("opencode", config_path, True, False, (), ())
+
+    command = opencode_plugin_hook_command(text)
+    paths: list[Path] = []
+    if command:
+        parts = shlex.split(command)
+        if "--log" in parts:
+            index = parts.index("--log") + 1
+            if index < len(parts):
+                paths.append(Path(parts[index]).expanduser())
+
+    return ProviderConfig(
+        "opencode",
+        config_path,
+        True,
+        True,
+        OPENCODE_EVENTS,
+        _dedupe_paths(paths),
+    )
+
+
 def detect_log_path(provider: str, home: Path | None = None) -> Path:
     if provider == "codex":
         config = detect_codex_config(home)
@@ -250,6 +334,8 @@ def detect_log_path(provider: str, home: Path | None = None) -> Path:
         config = detect_claude_config(home)
     elif provider == "grok":
         config = detect_grok_config(home)
+    elif provider == "opencode":
+        config = detect_opencode_config(home)
     else:
         config = ProviderConfig(provider, default_log_path(provider, home), False, False, (), ())
     if config.log_paths:

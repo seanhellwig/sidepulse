@@ -12,6 +12,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,9 @@ from .providers import (
     CLAUDE_EVENTS,
     CODEX_EVENTS,
     GROK_EVENTS,
+    OPENCODE_PLUGIN_MARKER,
     default_grok_hook_config_path,
+    default_opencode_plugin_path,
     detect_log_path,
 )
 
@@ -263,6 +266,71 @@ def uninstall_grok_hooks(
                 pass
 
     return InstallResult("grok", config, target_log, changed, backup, dry_run)
+
+
+OPENCODE_COMMAND_PLACEHOLDER = '"__SIDEPULSE_HOOK_COMMAND__"'
+
+
+def opencode_plugin_source(
+    log_path: Path,
+    python_executable: str | None = None,
+) -> str:
+    """Render the opencode plugin with this machine's hook command baked in."""
+    template = (
+        resources.files("sidepulse.resources")
+        .joinpath("opencode_plugin.js")
+        .read_text(encoding="utf-8")
+    )
+    command = hook_command("opencode", log_path, python_executable)
+    # json.dumps produces a correctly escaped JS string literal, which matters
+    # because the command carries shell quoting and absolute paths.
+    return template.replace(OPENCODE_COMMAND_PLACEHOLDER, json.dumps(command))
+
+
+def install_opencode_hooks(
+    log_path: Path | None = None,
+    config_path: Path | None = None,
+    dry_run: bool = False,
+    python_executable: str | None = None,
+) -> InstallResult:
+    config = config_path or default_opencode_plugin_path()
+    target_log = (log_path or detect_log_path("opencode")).expanduser()
+    source = opencode_plugin_source(target_log, python_executable)
+
+    existing = config.read_text() if config.exists() else None
+    changed = existing != source
+    backup = None
+    if changed and not dry_run:
+        config.parent.mkdir(parents=True, exist_ok=True)
+        # Only back up a file we did not generate; regenerating our own plugin
+        # every install would otherwise litter the directory with backups.
+        if existing is not None and OPENCODE_PLUGIN_MARKER not in existing:
+            backup = backup_file(config)
+        config.write_text(source)
+        target_log.parent.mkdir(parents=True, exist_ok=True)
+        target_log.touch(exist_ok=True)
+
+    return InstallResult("opencode", config, target_log, changed, backup, dry_run)
+
+
+def uninstall_opencode_hooks(
+    log_path: Path | None = None,
+    config_path: Path | None = None,
+    dry_run: bool = False,
+) -> InstallResult:
+    config = config_path or default_opencode_plugin_path()
+    target_log = (log_path or detect_log_path("opencode")).expanduser()
+
+    existing = config.read_text() if config.exists() else None
+    # A hand-written plugin at this path is left untouched.
+    changed = existing is not None and OPENCODE_PLUGIN_MARKER in existing
+    if changed and not dry_run:
+        try:
+            config.unlink()
+        except FileNotFoundError:
+            pass
+
+    return InstallResult("opencode", config, target_log, changed, None, dry_run)
 
 
 def hook_command(
