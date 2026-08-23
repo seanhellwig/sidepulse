@@ -8,21 +8,47 @@ from pathlib import Path
 from typing import Any
 
 from .battery import DEFAULT_POWER_CHANGE_PREVIEW_SECONDS
-from .session_actions import SESSION_OPEN_CHOICES
-from .terminal_apps import DEFAULT_TERMINAL_APP, normalize_terminal_app
+from .session_actions import SESSION_OPEN_CHOICES, SESSION_OPEN_TERMINAL
 
 
+TERMINAL_APP_TERMINAL = "terminal"
+TERMINAL_APP_ITERM = "iterm"
+TERMINAL_APP_GHOSTTY = "ghostty"
+TERMINAL_APP_WARP = "warp"
+TERMINAL_APP_KITTY = "kitty"
+TERMINAL_APP_WEZTERM = "wezterm"
+TERMINAL_APP_ALACRITTY = "alacritty"
+TERMINAL_APP_CUSTOM = "custom"
+TERMINAL_APP_CHOICES = (
+    TERMINAL_APP_TERMINAL,
+    TERMINAL_APP_ITERM,
+    TERMINAL_APP_GHOSTTY,
+    TERMINAL_APP_WARP,
+    TERMINAL_APP_KITTY,
+    TERMINAL_APP_WEZTERM,
+    TERMINAL_APP_ALACRITTY,
+    TERMINAL_APP_CUSTOM,
+)
 LED_DISPLAY_AGENT = "agent"
 LED_DISPLAY_BATTERY = "battery"
-LED_DISPLAY_CHOICES = (LED_DISPLAY_AGENT, LED_DISPLAY_BATTERY)
-CLOSED_LID_AWAKE_NEVER = "never"
-CLOSED_LID_AWAKE_AGENTS = "agents"
-CLOSED_LID_AWAKE_ALWAYS = "always"
-CLOSED_LID_AWAKE_CHOICES = (
-    CLOSED_LID_AWAKE_NEVER,
-    CLOSED_LID_AWAKE_AGENTS,
-    CLOSED_LID_AWAKE_ALWAYS,
+LED_DISPLAY_CUSTOM = "custom"
+LED_DISPLAY_CHOICES = (LED_DISPLAY_AGENT, LED_DISPLAY_BATTERY, LED_DISPLAY_CUSTOM)
+SLEEP_PREVENTION_NEVER = "never"
+SLEEP_PREVENTION_AGENTS = "agents"
+SLEEP_PREVENTION_ALWAYS = "always"
+SLEEP_PREVENTION_CHOICES = (
+    SLEEP_PREVENTION_NEVER,
+    SLEEP_PREVENTION_AGENTS,
+    SLEEP_PREVENTION_ALWAYS,
 )
+CLOSED_LID_AWAKE_NEVER = SLEEP_PREVENTION_NEVER
+CLOSED_LID_AWAKE_AGENTS = SLEEP_PREVENTION_AGENTS
+CLOSED_LID_AWAKE_ALWAYS = SLEEP_PREVENTION_ALWAYS
+CLOSED_LID_AWAKE_CHOICES = SLEEP_PREVENTION_CHOICES
+OPEN_LID_AWAKE_NEVER = SLEEP_PREVENTION_NEVER
+OPEN_LID_AWAKE_AGENTS = SLEEP_PREVENTION_AGENTS
+OPEN_LID_AWAKE_ALWAYS = SLEEP_PREVENTION_ALWAYS
+OPEN_LID_AWAKE_CHOICES = SLEEP_PREVENTION_CHOICES
 LID_ANIMATION_CLOSED = "closed"
 LID_ANIMATION_OPEN = "open"
 LID_ANIMATION_CHOICES = (LID_ANIMATION_CLOSED, LID_ANIMATION_OPEN)
@@ -57,6 +83,22 @@ DEFAULT_LID_OPEN_ANIMATION_PROGRAM = "\n".join(
 )
 DEFAULT_LID_CLOSED_ANIMATION_SECONDS = 0.9
 DEFAULT_LID_OPEN_ANIMATION_SECONDS = 1.0
+DEFAULT_RECENT_SESSION_RETENTION_SECONDS = 48 * 60 * 60
+DEFAULT_IDLE_TIMEOUT_SECONDS = 60 * 60
+DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT = 20.0
+HISTORY_TIMEFRAME_1H_SECONDS = 60 * 60
+HISTORY_TIMEFRAME_6H_SECONDS = 6 * 60 * 60
+HISTORY_TIMEFRAME_12H_SECONDS = 12 * 60 * 60
+HISTORY_TIMEFRAME_24H_SECONDS = 24 * 60 * 60
+HISTORY_TIMEFRAME_48H_SECONDS = 48 * 60 * 60
+DEFAULT_HISTORY_TIMEFRAME_SECONDS = HISTORY_TIMEFRAME_12H_SECONDS
+HISTORY_TIMEFRAME_CHOICES = (
+    HISTORY_TIMEFRAME_1H_SECONDS,
+    HISTORY_TIMEFRAME_6H_SECONDS,
+    HISTORY_TIMEFRAME_12H_SECONDS,
+    HISTORY_TIMEFRAME_24H_SECONDS,
+    HISTORY_TIMEFRAME_48H_SECONDS,
+)
 
 
 @dataclass(frozen=True)
@@ -95,8 +137,8 @@ class AgentMonitorSettings:
     claude_transcripts_enabled: bool = False
     led_display: str = LED_DISPLAY_AGENT
     devices: tuple[DeviceDisplaySetting, ...] = ()
+    sleep_prevention_policy: str = SLEEP_PREVENTION_AGENTS
     virtual_status_device_enabled: bool = False
-    closed_lid_awake_policy: str = CLOSED_LID_AWAKE_NEVER
     closed_lid_system_override_enabled: bool = False
     lid_closed_animation: LedAnimationSetting = field(
         default_factory=lambda: default_lid_animation(LID_ANIMATION_CLOSED)
@@ -108,7 +150,13 @@ class AgentMonitorSettings:
     battery_show_on_power_change: bool = True
     battery_power_change_preview_seconds: float = DEFAULT_POWER_CHANGE_PREVIEW_SECONDS
     session_open_preferences: dict[str, str] = field(default_factory=dict)
-    terminal_app: str = DEFAULT_TERMINAL_APP
+    grok_session_open_action: str = SESSION_OPEN_TERMINAL
+    session_terminal_app: str = TERMINAL_APP_TERMINAL
+    custom_terminal_path: str = ""
+    recent_session_retention_seconds: float = DEFAULT_RECENT_SESSION_RETENTION_SECONDS
+    idle_timeout_seconds: float = DEFAULT_IDLE_TIMEOUT_SECONDS
+    sleep_prevention_min_battery_percent: float = DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT
+    history_timeframe_seconds: float = DEFAULT_HISTORY_TIMEFRAME_SECONDS
     setup_screen_completed: bool = False
 
     def transcript_enabled(self, provider: str) -> bool:
@@ -239,9 +287,10 @@ class AgentMonitorSettings:
         return replace(self, devices=devices)
 
     def session_open_action(self, provider: str, origin: str | None = None) -> str | None:
+        provider_key = provider.lower()
         if origin:
             action = self.session_open_preferences.get(
-                session_open_preference_key(provider, origin)
+                session_open_preference_key(provider_key, origin)
             )
             if action in SESSION_OPEN_CHOICES:
                 return action
@@ -251,7 +300,12 @@ class AgentMonitorSettings:
             if action in SESSION_OPEN_CHOICES:
                 return action
 
-        action = self.session_open_preferences.get(provider.lower())
+        if provider_key == "grok":
+            action = self.grok_session_open_action
+            if action in SESSION_OPEN_CHOICES:
+                return action
+
+        action = self.session_open_preferences.get(provider_key)
         if action in SESSION_OPEN_CHOICES:
             return action
         return None
@@ -264,6 +318,8 @@ class AgentMonitorSettings:
     ) -> "AgentMonitorSettings":
         if action not in SESSION_OPEN_CHOICES:
             raise ValueError(f"Unknown session open action: {action}")
+        if provider.lower() == "grok" and not origin:
+            return self.with_provider_session_open_action(provider, action)
         key = session_open_preference_key(provider, origin)
         preferences = dict(self.session_open_preferences)
         preferences[key] = action
@@ -280,16 +336,33 @@ class AgentMonitorSettings:
         preferences = {
             key: value
             for key, value in self.session_open_preferences.items()
-            if not key.startswith(prefix)
+            if key != provider_key and not key.startswith(prefix)
         }
+        if provider_key == "grok":
+            return replace(
+                self,
+                session_open_preferences=preferences,
+                grok_session_open_action=action,
+            )
         preferences[provider_key] = action
         return replace(self, session_open_preferences=preferences)
 
-    def with_terminal_app(self, app: str) -> "AgentMonitorSettings":
-        normalized = normalize_terminal_app(app)
-        if normalized is None:
-            raise ValueError(f"Unknown terminal app: {app}")
-        return replace(self, terminal_app=normalized)
+    def with_session_terminal(
+        self,
+        terminal_app: str,
+        custom_path: str | None = None,
+    ) -> "AgentMonitorSettings":
+        terminal = normalize_terminal_app(terminal_app)
+        path = self.custom_terminal_path
+        if custom_path is not None:
+            path = str(custom_path)
+        if terminal != TERMINAL_APP_CUSTOM:
+            path = self.custom_terminal_path
+        return replace(
+            self,
+            session_terminal_app=terminal,
+            custom_terminal_path=path,
+        )
 
     def with_battery_full_charge_watts(self, watts: float | None) -> "AgentMonitorSettings":
         if watts is not None and watts <= 0:
@@ -321,9 +394,15 @@ class AgentMonitorSettings:
         raise ValueError(f"Unknown lid animation: {kind}")
 
     def with_closed_lid_awake_policy(self, policy: str) -> "AgentMonitorSettings":
-        if policy not in CLOSED_LID_AWAKE_CHOICES:
-            raise ValueError(f"Unknown closed-lid awake policy: {policy}")
-        return replace(self, closed_lid_awake_policy=policy)
+        return self.with_sleep_prevention_policy(policy)
+
+    def with_open_lid_awake_policy(self, policy: str) -> "AgentMonitorSettings":
+        return self.with_sleep_prevention_policy(policy)
+
+    def with_sleep_prevention_policy(self, policy: str) -> "AgentMonitorSettings":
+        if policy not in SLEEP_PREVENTION_CHOICES:
+            raise ValueError(f"Unknown sleep prevention policy: {policy}")
+        return replace(self, sleep_prevention_policy=policy)
 
     def with_closed_lid_system_override(self, enabled: bool) -> "AgentMonitorSettings":
         return replace(self, closed_lid_system_override_enabled=bool(enabled))
@@ -351,12 +430,39 @@ class AgentMonitorSettings:
     def with_virtual_status_device(self, enabled: bool) -> "AgentMonitorSettings":
         return replace(self, virtual_status_device_enabled=bool(enabled))
 
+    def with_agent_list_timing(
+        self,
+        *,
+        recent_session_retention_seconds: float | None = None,
+        idle_timeout_seconds: float | None = None,
+    ) -> "AgentMonitorSettings":
+        retention = self.recent_session_retention_seconds
+        idle_timeout = self.idle_timeout_seconds
+        if recent_session_retention_seconds is not None:
+            retention = normalize_seconds_setting(recent_session_retention_seconds)
+        if idle_timeout_seconds is not None:
+            idle_timeout = normalize_seconds_setting(idle_timeout_seconds)
+        return replace(
+            self,
+            recent_session_retention_seconds=retention,
+            idle_timeout_seconds=idle_timeout,
+        )
+
+    def with_sleep_prevention_battery_safeguard(self, percent: float) -> "AgentMonitorSettings":
+        return replace(
+            self,
+            sleep_prevention_min_battery_percent=normalize_percent_setting(percent),
+        )
+
+    def with_history_timeframe(self, seconds: float) -> "AgentMonitorSettings":
+        return replace(self, history_timeframe_seconds=normalize_history_timeframe(seconds))
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "led_display": self.led_display,
             "devices": [device.to_dict() for device in self.devices],
+            "sleep_prevention_policy": self.sleep_prevention_policy,
             "virtual_status_device_enabled": self.virtual_status_device_enabled,
-            "closed_lid_awake_policy": self.closed_lid_awake_policy,
             "closed_lid_system_override_enabled": self.closed_lid_system_override_enabled,
             "lid_closed_animation": self.lid_closed_animation.to_dict(),
             "lid_open_animation": self.lid_open_animation.to_dict(),
@@ -370,7 +476,21 @@ class AgentMonitorSettings:
                 "power_change_preview_seconds": self.battery_power_change_preview_seconds,
             },
             "session_open_preferences": dict(sorted(self.session_open_preferences.items())),
-            "terminal_app": self.terminal_app,
+            "grok_session_open_action": self.grok_session_open_action,
+            "session_terminal": {
+                "app": self.session_terminal_app,
+                "custom_path": self.custom_terminal_path,
+            },
+            "agent_list": {
+                "recent_session_retention_seconds": self.recent_session_retention_seconds,
+                "idle_timeout_seconds": self.idle_timeout_seconds,
+            },
+            "sleep_prevention": {
+                "min_battery_percent": self.sleep_prevention_min_battery_percent,
+            },
+            "history": {
+                "timeframe_seconds": self.history_timeframe_seconds,
+            },
             "setup_screen_completed": self.setup_screen_completed,
         }
 
@@ -410,17 +530,43 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
     if not isinstance(battery, dict):
         battery = {}
 
+    terminal = data.get("session_terminal")
+    if not isinstance(terminal, dict):
+        terminal = {}
+
+    agent_list = data.get("agent_list")
+    if not isinstance(agent_list, dict):
+        agent_list = {}
+
+    sleep_prevention = data.get("sleep_prevention")
+    if not isinstance(sleep_prevention, dict):
+        sleep_prevention = {}
+
+    history = data.get("history")
+    if not isinstance(history, dict):
+        history = {}
+
     led_display = _led_display_setting(data.get("led_display"), LED_DISPLAY_AGENT)
+    session_open_preferences = _session_open_preferences(
+        data.get("session_open_preferences")
+    )
+    grok_session_open_action = _session_open_action_setting(
+        data.get("grok_session_open_action")
+    )
+    if grok_session_open_action is None:
+        grok_session_open_action = session_open_preferences.get(
+            "grok",
+            SESSION_OPEN_TERMINAL,
+        )
+    session_open_preferences.pop("grok", None)
     return AgentMonitorSettings(
         codex_transcripts_enabled=_bool_setting(transcript.get("codex"), False),
         claude_transcripts_enabled=_bool_setting(transcript.get("claude"), False),
         led_display=led_display,
         devices=_device_display_settings(data.get("devices"), led_display),
+        sleep_prevention_policy=_sleep_prevention_policy_from_settings(data),
         virtual_status_device_enabled=_bool_setting(
             data.get("virtual_status_device_enabled"), False
-        ),
-        closed_lid_awake_policy=_closed_lid_awake_policy(
-            data.get("closed_lid_awake_policy"),
         ),
         closed_lid_system_override_enabled=_bool_setting(
             data.get("closed_lid_system_override_enabled"),
@@ -445,8 +591,36 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
             battery.get("power_change_preview_seconds"),
             DEFAULT_POWER_CHANGE_PREVIEW_SECONDS,
         ),
-        session_open_preferences=_session_open_preferences(data.get("session_open_preferences")),
-        terminal_app=normalize_terminal_app(data.get("terminal_app")) or DEFAULT_TERMINAL_APP,
+        session_open_preferences=session_open_preferences,
+        grok_session_open_action=grok_session_open_action,
+        session_terminal_app=normalize_terminal_app(terminal.get("app")),
+        custom_terminal_path=_string_setting(terminal.get("custom_path")),
+        recent_session_retention_seconds=_nonnegative_float_setting(
+            agent_list.get(
+                "recent_session_retention_seconds",
+                data.get("recent_session_retention_seconds"),
+            ),
+            DEFAULT_RECENT_SESSION_RETENTION_SECONDS,
+        ),
+        idle_timeout_seconds=_nonnegative_float_setting(
+            agent_list.get("idle_timeout_seconds", data.get("idle_timeout_seconds")),
+            DEFAULT_IDLE_TIMEOUT_SECONDS,
+        ),
+        sleep_prevention_min_battery_percent=normalize_percent_setting(
+            sleep_prevention.get(
+                "min_battery_percent",
+                data.get(
+                    "sleep_prevention_min_battery_percent",
+                    DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT,
+                ),
+            )
+        ),
+        history_timeframe_seconds=normalize_history_timeframe(
+            history.get(
+                "timeframe_seconds",
+                data.get("history_timeframe_seconds", DEFAULT_HISTORY_TIMEFRAME_SECONDS),
+            )
+        ),
         setup_screen_completed=_bool_setting(data.get("setup_screen_completed"), False),
     )
 
@@ -473,10 +647,42 @@ def _led_display_setting(value: object, default: str) -> str:
     return default
 
 
-def _closed_lid_awake_policy(value: object) -> str:
-    if isinstance(value, str) and value in CLOSED_LID_AWAKE_CHOICES:
+def normalize_terminal_app(value: object) -> str:
+    if isinstance(value, str) and value in TERMINAL_APP_CHOICES:
         return value
-    return CLOSED_LID_AWAKE_NEVER
+    return TERMINAL_APP_TERMINAL
+
+
+def _string_setting(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _sleep_prevention_policy(value: object, default: str = SLEEP_PREVENTION_AGENTS) -> str:
+    if isinstance(value, str) and value in SLEEP_PREVENTION_CHOICES:
+        return value
+    return default
+
+
+def _sleep_prevention_policy_from_settings(data: dict[str, Any]) -> str:
+    direct = _sleep_prevention_policy(data.get("sleep_prevention_policy"), "")
+    if direct:
+        return direct
+
+    legacy_values = (
+        data.get("open_lid_awake_policy"),
+        data.get("closed_lid_awake_policy"),
+    )
+    legacy_policies = [
+        _sleep_prevention_policy(value, "")
+        for value in legacy_values
+    ]
+    if SLEEP_PREVENTION_ALWAYS in legacy_policies:
+        return SLEEP_PREVENTION_ALWAYS
+    if SLEEP_PREVENTION_AGENTS in legacy_policies:
+        return SLEEP_PREVENTION_AGENTS
+    if SLEEP_PREVENTION_NEVER in legacy_policies:
+        return SLEEP_PREVENTION_NEVER
+    return SLEEP_PREVENTION_AGENTS
 
 
 def _device_display_settings(value: object, default_display: str) -> tuple[DeviceDisplaySetting, ...]:
@@ -527,6 +733,12 @@ def _session_open_preferences(value: object) -> dict[str, str]:
     return result
 
 
+def _session_open_action_setting(value: object) -> str | None:
+    if isinstance(value, str) and value in SESSION_OPEN_CHOICES:
+        return value
+    return None
+
+
 def session_open_preference_key(provider: str, origin: str | None = None) -> str:
     if origin:
         return f"origin:{provider.lower()}:{normalize_session_origin_key(origin)}"
@@ -550,6 +762,33 @@ def _float_setting(value: object, default: float) -> float:
     if isinstance(value, (int, float)):
         return float(value)
     return default
+
+
+def _nonnegative_float_setting(value: object, default: float) -> float:
+    if isinstance(value, (int, float)):
+        return normalize_seconds_setting(value)
+    return default
+
+
+def normalize_seconds_setting(value: object) -> float:
+    if isinstance(value, (int, float)):
+        return max(0.0, float(value))
+    return 0.0
+
+
+def normalize_percent_setting(value: object) -> float:
+    if isinstance(value, (int, float)):
+        return max(0.0, min(100.0, float(value)))
+    return DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT
+
+
+def normalize_history_timeframe(value: object) -> float:
+    if isinstance(value, (int, float)):
+        candidate = float(value)
+        for choice in HISTORY_TIMEFRAME_CHOICES:
+            if abs(candidate - float(choice)) < 0.5:
+                return float(choice)
+    return float(DEFAULT_HISTORY_TIMEFRAME_SECONDS)
 
 
 def normalize_brightness(value: object) -> int:

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 try:
@@ -29,11 +30,14 @@ try:
         NSMenuItem,
         NSOffState,
         NSOnState,
+        NSOpenPanel,
         NSPopUpButton,
         NSScrollView,
         NSSavePanel,
         NSSlider,
         NSStatusBar,
+        NSTabView,
+        NSTabViewItem,
         NSTextField,
         NSTextView,
         NSView,
@@ -47,9 +51,14 @@ try:
     from Foundation import NSObject, NSString, NSTimer, NSURL
 except ImportError as exc:  # pragma: no cover - only exercised on non-macOS setups.
     raise SystemExit(
-        "The status-bar app requires PyObjC/AppKit:\n"
+        f"The status-bar app requires PyObjC/AppKit ({exc}):\n"
         "  python3 -m pip install pyobjc-framework-Cocoa"
     ) from exc
+
+try:
+    from ScriptingBridge import SBApplication
+except ImportError:  # pragma: no cover - only the Ghostty integration needs this.
+    SBApplication = None
 
 from .battery import (
     BatteryLedController,
@@ -59,9 +68,13 @@ from .battery import (
     read_battery_snapshot,
 )
 from .audit import (
+    append_status_history_record,
     default_status_audit_log_path,
+    default_status_history_log_path,
     export_status_audit_csv,
     export_status_audit_html,
+    read_status_history_records,
+    status_history_record,
 )
 from .collector import LiveAgentMonitor, SourceSpec, read_recent_lines
 from .device_writer import (
@@ -102,7 +115,9 @@ from .virtual_device import VIRTUAL_DEVICE_ID, VIRTUAL_DEVICE_NAME, VirtualStatu
 from .lid_sleep import (
     LID_POLL_SECONDS,
     ClosedLidAwakeController,
+    MacSleepSnapshot,
     read_lid_closed,
+    read_mac_sleep_snapshot,
     sleep_helper_install_command,
     sleep_helper_installed,
 )
@@ -134,30 +149,43 @@ from .session_actions import (
     session_open_target,
 )
 from .settings import (
-    CLOSED_LID_AWAKE_AGENTS,
-    CLOSED_LID_AWAKE_ALWAYS,
-    CLOSED_LID_AWAKE_CHOICES,
-    CLOSED_LID_AWAKE_NEVER,
+    DEFAULT_IDLE_TIMEOUT_SECONDS,
+    DEFAULT_HISTORY_TIMEFRAME_SECONDS,
+    DEFAULT_RECENT_SESSION_RETENTION_SECONDS,
+    DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT,
+    HISTORY_TIMEFRAME_1H_SECONDS,
+    HISTORY_TIMEFRAME_6H_SECONDS,
+    HISTORY_TIMEFRAME_12H_SECONDS,
+    HISTORY_TIMEFRAME_24H_SECONDS,
+    HISTORY_TIMEFRAME_48H_SECONDS,
+    HISTORY_TIMEFRAME_CHOICES,
     LED_DISPLAY_AGENT,
     LED_DISPLAY_BATTERY,
+    LED_DISPLAY_CUSTOM,
     LID_ANIMATION_CLOSED,
     LID_ANIMATION_OPEN,
+    SLEEP_PREVENTION_AGENTS,
+    SLEEP_PREVENTION_ALWAYS,
+    SLEEP_PREVENTION_CHOICES,
+    SLEEP_PREVENTION_NEVER,
+    TERMINAL_APP_ALACRITTY,
+    TERMINAL_APP_CUSTOM,
+    TERMINAL_APP_GHOSTTY,
+    TERMINAL_APP_ITERM,
+    TERMINAL_APP_KITTY,
+    TERMINAL_APP_TERMINAL,
+    TERMINAL_APP_CHOICES,
+    TERMINAL_APP_WARP,
+    TERMINAL_APP_WEZTERM,
     LedAnimationSetting,
     default_settings_path,
     default_lid_animation,
     load_settings,
+    normalize_terminal_app,
     normalize_animation_duration,
     save_settings,
 )
 from .status_bar_launch import install_launch_agent, launch_agent_installed
-from .terminal_apps import (
-    installed_terminal_apps,
-    normalize_terminal_app,
-    open_command_in_terminal,
-    open_script_in_terminal,
-    resolve_terminal_app,
-    terminal_app_label,
-)
 
 
 @dataclass(frozen=True)
@@ -179,6 +207,23 @@ class StatusBarDevice:
     reason: str = ""
 
 
+@dataclass(frozen=True)
+class TerminalAppSpec:
+    key: str
+    label: str
+    app_names: tuple[str, ...]
+    system_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TerminalSessionHints:
+    provider: str
+    session_id: str
+    cwd: str
+    title: str
+    match_title: str = ""
+
+
 STATE_IDLE = StatusBarState("Idle", "circle", 4)
 STATE_WORKING = StatusBarState("Working", "arrow.triangle.2.circlepath", 2)
 STATE_DONE = StatusBarState("Done", "checkmark.circle", 3)
@@ -190,19 +235,62 @@ STATUS_BAR_KEEPALIVE_VOLUME_NAMES = (
 )
 STATUS_BAR_REFRESH_SECONDS = 15.0
 STATUS_BAR_DEVICE_POLL_SECONDS = 2.0
+STATUS_BAR_SESSION_HISTORY_LIMIT = 10
 SCREEN_BAR_FEATURE_ENABLED = True
 STATUS_BAR_MAX_LINES_PER_SOURCE = 500
 STATUS_BAR_STARTUP_REPLAY_LINES = 200
+STATUS_BAR_HISTORY_CHART_RECORD_LIMIT = 2400
+STATUS_BAR_HISTORY_CHART_RECORD_LIMIT_PADDING = 300
+STATUS_BAR_HISTORY_CHART_RECORD_LIMIT_MULTIPLIER = 3.0
 LID_ANIMATION_RESTORE_FUDGE_SECONDS = 0.15
 LID_ANIMATION_LABELS = {
     LID_ANIMATION_CLOSED: "Lid Closed",
     LID_ANIMATION_OPEN: "Lid Open",
 }
-CLOSED_LID_AWAKE_LABELS = {
-    CLOSED_LID_AWAKE_NEVER: "Never",
-    CLOSED_LID_AWAKE_AGENTS: "When Agents Work",
-    CLOSED_LID_AWAKE_ALWAYS: "Always",
+SLEEP_PREVENTION_LABELS = {
+    SLEEP_PREVENTION_NEVER: "Never",
+    SLEEP_PREVENTION_AGENTS: "When Agents Work",
+    SLEEP_PREVENTION_ALWAYS: "Always",
 }
+HISTORY_TIMEFRAME_LABELS = {
+    HISTORY_TIMEFRAME_1H_SECONDS: "Last 1h",
+    HISTORY_TIMEFRAME_6H_SECONDS: "Last 6h",
+    HISTORY_TIMEFRAME_12H_SECONDS: "Last 12h",
+    HISTORY_TIMEFRAME_24H_SECONDS: "Last 24h",
+    HISTORY_TIMEFRAME_48H_SECONDS: "Last 48h",
+}
+TERMINAL_APP_LABELS = {
+    TERMINAL_APP_TERMINAL: "Terminal",
+    TERMINAL_APP_ITERM: "iTerm",
+    TERMINAL_APP_GHOSTTY: "Ghostty",
+    TERMINAL_APP_WARP: "Warp",
+    TERMINAL_APP_KITTY: "Kitty",
+    TERMINAL_APP_WEZTERM: "WezTerm",
+    TERMINAL_APP_ALACRITTY: "Alacritty",
+    TERMINAL_APP_CUSTOM: "Custom",
+}
+TERMINAL_APP_SPECS = (
+    TerminalAppSpec(
+        TERMINAL_APP_TERMINAL,
+        "Terminal",
+        ("Terminal.app",),
+        (
+            "/System/Applications/Utilities/Terminal.app",
+            "/Applications/Utilities/Terminal.app",
+            "/Applications/Terminal.app",
+        ),
+    ),
+    TerminalAppSpec(TERMINAL_APP_ITERM, "iTerm", ("iTerm.app", "iTerm2.app")),
+    TerminalAppSpec(
+        TERMINAL_APP_GHOSTTY,
+        "Ghostty",
+        ("Ghostty.app", "Ghostly.app"),
+    ),
+    TerminalAppSpec(TERMINAL_APP_WARP, "Warp", ("Warp.app",)),
+    TerminalAppSpec(TERMINAL_APP_KITTY, "Kitty", ("kitty.app", "Kitty.app")),
+    TerminalAppSpec(TERMINAL_APP_WEZTERM, "WezTerm", ("WezTerm.app",)),
+    TerminalAppSpec(TERMINAL_APP_ALACRITTY, "Alacritty", ("Alacritty.app",)),
+)
 
 
 def state_for_mode(mode: AgentMode) -> StatusBarState:
@@ -217,6 +305,41 @@ def state_for_mode(mode: AgentMode) -> StatusBarState:
     if mode == AgentMode.COMPLETED:
         return STATE_DONE
     return STATE_IDLE
+
+
+def awake_policy_should_hold(policy: str, *, agents_active: bool) -> bool:
+    if policy == SLEEP_PREVENTION_ALWAYS:
+        return True
+    if policy == SLEEP_PREVENTION_AGENTS:
+        return agents_active
+    return False
+
+
+def sleep_prevention_battery_safeguard(
+    snapshot: BatterySnapshot | None,
+    threshold_percent: float,
+) -> tuple[bool, str]:
+    threshold = max(0.0, min(100.0, float(threshold_percent)))
+    threshold_text = format_percent_value(threshold)
+    if threshold <= 0:
+        return False, "disabled"
+    if snapshot is None:
+        return False, f"battery unknown, threshold {threshold_text}"
+    if not snapshot.battery_present:
+        return False, f"no battery, threshold {threshold_text}"
+    battery_text = format_percent_value(snapshot.percent)
+    if snapshot.is_plugged:
+        return False, f"battery {battery_text}, plugged in, threshold {threshold_text}"
+    if snapshot.percent < threshold:
+        return True, f"battery {battery_text}, threshold {threshold_text}"
+    return False, f"battery {battery_text}, threshold {threshold_text}"
+
+
+def format_percent_value(value: float | int) -> str:
+    number = float(value)
+    if number.is_integer():
+        return f"{int(number)}%"
+    return f"{number:.1f}%"
 
 
 def replay_recent_debug_logs(
@@ -285,8 +408,16 @@ class StatusBarController(NSObject):
         )
         self.last_keep_awake_error = None
         self.last_closed_lid_awake_error = None
+        self.last_mac_sleep_error = None
+        self.last_mac_sleep_snapshot = None
+        self.last_status_history_error = None
         self.last_status_read_error = None
         self.event_refresh_pending = False
+        self.agent_awake_last_mode = None
+        self.agent_awake_grace_until_monotonic = None
+        self.agent_awake_requested = False
+        self.battery_sleep_safeguard_active = False
+        self.battery_sleep_safeguard_reason = ""
         self.last_lid_closed = None
         self.last_lid_error = None
         self.led_animation_until_monotonic = 0.0
@@ -344,8 +475,16 @@ class StatusBarController(NSObject):
         except Exception as exc:
             log_status_bar(f"refresh error: {exc}")
             self.set_status(STATE_ASK)
-            self.sync_keep_awake(AgentMode.BLOCKED_ERROR)
-            self.sync_leds(AgentMode.BLOCKED_ERROR, None, LED_DISPLAY_AGENT)
+            battery_snapshot = self.read_battery_snapshot()
+            self.sync_keep_awake(AgentMode.BLOCKED_ERROR, battery_snapshot)
+            mac_sleep_snapshot = self.read_mac_sleep_snapshot()
+            self.record_status_history(
+                AgentMode.BLOCKED_ERROR,
+                STATE_ASK,
+                battery_snapshot,
+                mac_sleep_snapshot,
+            )
+            self.sync_leds(AgentMode.BLOCKED_ERROR, battery_snapshot, LED_DISPLAY_AGENT)
             self.status_item.setMenu_(build_error_menu(exc))
             return
 
@@ -354,7 +493,14 @@ class StatusBarController(NSObject):
         state = state_for_mode(snapshot.aggregate.mode)
         self.observe_connected_devices()
         self.set_status(state)
-        self.sync_keep_awake(snapshot.aggregate.mode)
+        self.sync_keep_awake(snapshot.aggregate.mode, battery_snapshot)
+        mac_sleep_snapshot = self.read_mac_sleep_snapshot()
+        self.record_status_history(
+            snapshot.aggregate.mode,
+            state,
+            battery_snapshot,
+            mac_sleep_snapshot,
+        )
         self.sync_leds(
             snapshot.aggregate.mode,
             battery_snapshot,
@@ -377,7 +523,11 @@ class StatusBarController(NSObject):
     def resumeSession_(self, sender):
         command = sender.representedObject()
         if command:
-            open_terminal_command(str(command), app=self.settings.terminal_app)
+            open_terminal_command(
+                str(command),
+                terminal_app=self.settings.session_terminal_app,
+                custom_terminal_path=self.settings.custom_terminal_path,
+            )
 
     @objc.IBAction
     def openSession_(self, sender):
@@ -434,8 +584,49 @@ class StatusBarController(NSObject):
             self.refresh_settings_window()
             return
         self.set_settings_message(
-            f"{provider.title()} sessions: {provider_open_action_label(provider, action)}."
+            f"{provider.title()} sessions: "
+            f"{provider_open_action_label(provider, action, self.settings)}."
         )
+
+    @objc.IBAction
+    def setSessionTerminal_(self, sender):
+        selected = sender.selectedItem()
+        terminal = selected.representedObject() if selected is not None else None
+        if not isinstance(terminal, str):
+            return
+        terminal = normalize_terminal_app(terminal)
+        if terminal == TERMINAL_APP_CUSTOM and not self.settings.custom_terminal_path:
+            self.choose_session_terminal_app()
+            return
+        if terminal != TERMINAL_APP_CUSTOM and not terminal_app_installed(terminal):
+            self.set_settings_message(f"{terminal_app_label(terminal)} is not installed.")
+            self.refresh_settings_window()
+            return
+        self.set_session_terminal(terminal)
+
+    @objc.IBAction
+    def setHistoryTimeframe_(self, sender):
+        selected = sender.selectedItem()
+        value = selected.representedObject() if selected is not None else None
+        if not isinstance(value, (int, float)):
+            return
+        try:
+            self.settings = self.settings.with_history_timeframe(float(value))
+            save_settings(self.settings)
+        except Exception as exc:
+            self.set_settings_message(f"Could not save history timeframe: {exc}")
+            self.settings = load_settings()
+            self.refresh_settings_window()
+            return
+
+        self.refresh_history_chart()
+        self.set_settings_message(
+            f"History timeframe: {history_timeframe_label(self.settings.history_timeframe_seconds)}."
+        )
+
+    @objc.IBAction
+    def chooseSessionTerminal_(self, _sender):
+        self.choose_session_terminal_app()
 
     @objc.IBAction
     def toggleDeviceConnection_(self, _sender):
@@ -453,11 +644,15 @@ class StatusBarController(NSObject):
 
     @objc.IBAction
     def setClosedLidAwakePolicy_(self, sender):
-        self.set_closed_lid_awake_policy(sender.representedObject())
+        self.set_sleep_prevention_policy(sender.representedObject())
 
     @objc.IBAction
-    def setTerminalApp_(self, sender):
-        self.set_terminal_app(sender.representedObject())
+    def setOpenLidAwakePolicy_(self, sender):
+        self.set_sleep_prevention_policy(sender.representedObject())
+
+    @objc.IBAction
+    def setSleepPreventionPolicy_(self, sender):
+        self.set_sleep_prevention_policy(sender.representedObject())
 
     @objc.IBAction
     def openSettings_(self, _sender):
@@ -536,12 +731,20 @@ class StatusBarController(NSObject):
         self.set_battery_power_preview(sender.state() == NSOnState)
 
     @objc.IBAction
+    def saveAgentListTiming_(self, _sender):
+        self.save_agent_list_timing_from_fields()
+
+    @objc.IBAction
     def setDeviceDisplayAgent_(self, sender):
         self.set_device_display(sender.representedObject(), LED_DISPLAY_AGENT)
 
     @objc.IBAction
     def setDeviceDisplayBattery_(self, sender):
         self.set_device_display(sender.representedObject(), LED_DISPLAY_BATTERY)
+
+    @objc.IBAction
+    def setDeviceDisplayCustom_(self, sender):
+        self.set_device_display(sender.representedObject(), LED_DISPLAY_CUSTOM)
 
     @objc.IBAction
     def setDeviceBrightness_(self, sender):
@@ -614,7 +817,7 @@ class StatusBarController(NSObject):
         socket_path = default_event_socket_path()
         return LiveAgentMonitor(
             sources=(SourceSpec("event-bus", socket_path),),
-            stale_after_seconds=3600,
+            stale_after_seconds=self.settings.idle_timeout_seconds,
             latest_state_path=default_latest_state_path(),
         )
 
@@ -744,7 +947,8 @@ class StatusBarController(NSObject):
             try:
                 path = open_terminal_setup_command(
                     sleep_helper_install_command(),
-                    app=self.settings.terminal_app,
+                    terminal_app=self.settings.session_terminal_app,
+                    custom_terminal_path=self.settings.custom_terminal_path,
                 )
                 messages.append(f"Sleep prevention installer opened: {path}")
                 opened_sleep_installer = True
@@ -758,7 +962,7 @@ class StatusBarController(NSObject):
             return
 
         if opened_sleep_installer:
-            terminal_name = terminal_app_label(self.settings.terminal_app)
+            terminal_name = resume_terminal_app_label(self.settings)
             message = f"Finish the {terminal_name} setup, then click Set Up again."
             set_field_value(self.setup_fields.get("message"), message)
             log_status_bar(f"setup waiting: {message}")
@@ -856,11 +1060,23 @@ class StatusBarController(NSObject):
         for provider in HOOK_PROVIDERS:
             popup = self.settings_fields.get(f"{provider}_session_opener")
             if popup is not None:
-                select_popup_action(
+                refresh_provider_opener_popup(
                     popup,
+                    provider,
                     self.settings.session_open_action(provider)
                     or default_provider_open_action(provider),
+                    self.settings,
                 )
+        terminal_popup = self.settings_fields.get("session_terminal")
+        if terminal_popup is not None:
+            refresh_terminal_popup(
+                terminal_popup,
+                self.settings.session_terminal_app,
+            )
+        set_field_value(
+            self.settings_fields.get("custom_terminal_path"),
+            terminal_settings_detail(self.settings),
+        )
         closed = self.settings.lid_closed_animation
         opened = self.settings.lid_open_animation
         set_text_control_value(
@@ -879,11 +1095,82 @@ class StatusBarController(NSObject):
             self.settings_fields.get("open_animation_duration"),
             f"{opened.duration_seconds:g}",
         )
+        set_text_control_value(
+            self.settings_fields.get("recent_session_retention_hours"),
+            f"{self.settings.recent_session_retention_seconds / 3600:g}",
+        )
+        set_text_control_value(
+            self.settings_fields.get("idle_timeout_minutes"),
+            f"{self.settings.idle_timeout_seconds / 60:g}",
+        )
+        set_text_control_value(
+            self.settings_fields.get("sleep_prevention_min_battery_percent"),
+            f"{self.settings.sleep_prevention_min_battery_percent:g}",
+        )
+        timeframe_popup = self.settings_fields.get("status_history_timeframe")
+        if timeframe_popup is not None:
+            refresh_history_timeframe_popup(
+                timeframe_popup,
+                self.settings.history_timeframe_seconds,
+            )
+        self.refresh_history_chart()
+
+    def refresh_history_chart(self) -> None:
+        chart = self.settings_fields.get("status_history_chart")
+        status_label = self.settings_fields.get("status_history_status")
+        timeframe_seconds = self.settings.history_timeframe_seconds
+        try:
+            records = read_status_history_records(
+                limit=history_record_limit_for_timeframe(timeframe_seconds)
+            )
+            records = filter_status_history_records(records, timeframe_seconds)
+        except Exception as exc:
+            records = []
+            set_field_value(status_label, f"History: {exc}")
+        else:
+            set_field_value(
+                status_label,
+                status_history_status_text(records, timeframe_seconds),
+            )
+        if chart is not None and hasattr(chart, "setRecords_"):
+            if hasattr(chart, "setTimeframeSeconds_"):
+                chart.setTimeframeSeconds_(timeframe_seconds)
+            chart.setRecords_(records)
 
     def set_settings_message(self, message: str) -> None:
         set_field_value(self.settings_fields.get("message"), message)
         if message:
             log_status_bar(f"settings: {message}")
+
+    def set_session_terminal(
+        self,
+        terminal_app: str,
+        *,
+        custom_path: str | None = None,
+    ) -> None:
+        try:
+            self.settings = self.settings.with_session_terminal(
+                terminal_app,
+                custom_path,
+            )
+            save_settings(self.settings)
+        except Exception as exc:
+            self.set_settings_message(f"Could not save terminal: {exc}")
+            self.settings = load_settings()
+            self.refresh_settings_window()
+            return
+
+        self.refresh_settings_window()
+        self.set_settings_message(
+            f"Session resumes open in {terminal_app_label(self.settings.session_terminal_app)}."
+        )
+
+    def choose_session_terminal_app(self) -> None:
+        path = choose_terminal_app()
+        if path is None:
+            self.refresh_settings_window()
+            return
+        self.set_session_terminal(TERMINAL_APP_CUSTOM, custom_path=str(path))
 
     @objc.IBAction
     def exportDebugCsv_(self, _sender):
@@ -892,6 +1179,10 @@ class StatusBarController(NSObject):
     @objc.IBAction
     def exportDebugHtml_(self, _sender):
         self.export_debug_log("html")
+
+    @objc.IBAction
+    def refreshHistoryChart_(self, _sender):
+        self.refresh_history_chart()
 
     def export_debug_log(self, format_name: str) -> None:
         path = choose_debug_export_path(format_name)
@@ -955,6 +1246,48 @@ class StatusBarController(NSObject):
         self.refresh_settings_window()
         self.refresh_(None)
 
+    def save_agent_list_timing_from_fields(self) -> None:
+        retention_text = text_control_value(
+            self.settings_fields.get("recent_session_retention_hours")
+        )
+        idle_text = text_control_value(self.settings_fields.get("idle_timeout_minutes"))
+        battery_text = text_control_value(
+            self.settings_fields.get("sleep_prevention_min_battery_percent")
+        )
+        try:
+            retention_hours = float(retention_text) if retention_text else (
+                DEFAULT_RECENT_SESSION_RETENTION_SECONDS / 3600
+            )
+            idle_minutes = float(idle_text) if idle_text else (
+                DEFAULT_IDLE_TIMEOUT_SECONDS / 60
+            )
+            min_battery_percent = float(battery_text) if battery_text else (
+                DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT
+            )
+        except ValueError:
+            self.set_settings_message("Behavior settings must be numeric.")
+            return
+
+        try:
+            self.settings = self.settings.with_agent_list_timing(
+                recent_session_retention_seconds=retention_hours * 3600,
+                idle_timeout_seconds=idle_minutes * 60,
+            )
+            self.settings = self.settings.with_sleep_prevention_battery_safeguard(
+                min_battery_percent
+            )
+            save_settings(self.settings)
+        except Exception as exc:
+            self.set_settings_message(f"Could not save behavior settings: {exc}")
+            self.settings = load_settings()
+            self.refresh_settings_window()
+            return
+
+        self.reload_monitor()
+        self.set_settings_message("Behavior settings saved.")
+        self.refresh_settings_window()
+        self.refresh_(None)
+
     def set_battery_led_display(self, enabled: bool) -> None:
         try:
             display = LED_DISPLAY_BATTERY if enabled else LED_DISPLAY_AGENT
@@ -996,10 +1329,39 @@ class StatusBarController(NSObject):
             return
 
         self.reset_led_controllers_for_device(str(device_id))
-        label = "Battery Level" if display == LED_DISPLAY_BATTERY else "Agent Status"
-        self.set_settings_message(f"{device.name if device else device_id}: {label}.")
+        label = device_display_label(display)
+        clear_error = None
+        if display == LED_DISPLAY_CUSTOM:
+            clear_error = self.clear_manual_device_display(device)
+        name = device.name if device else device_id
+        if clear_error:
+            self.set_settings_message(f"{name}: {label}, clear failed: {clear_error}")
+        elif display == LED_DISPLAY_CUSTOM and device is not None and device.connected:
+            self.set_settings_message(f"{name}: {label}, LEDs cleared.")
+        else:
+            self.set_settings_message(f"{name}: {label}.")
         self.refresh_settings_window()
         self.refresh_(None)
+
+    def clear_manual_device_display(self, device: StatusBarDevice | None) -> str | None:
+        if device is None or not device.connected:
+            return None
+        if device.device_id == VIRTUAL_DEVICE_ID:
+            self.virtual_status_device.hide()
+            return None
+        try:
+            target = write_led_program("off", device_path=device.target)
+        except Exception as exc:
+            error = str(exc)
+            self.device_errors[device.device_id] = error
+            self.last_led_error = error
+            log_status_bar(f"manual clear error {device.name}: {error}")
+            return error
+
+        self.device_errors.pop(device.device_id, None)
+        self.last_led_error = next(iter(self.device_errors.values()), None)
+        log_status_bar(f"manual clear device={device.name} target={target}")
+        return None
 
     def set_device_brightness(self, device_id: str | None, brightness: int | float) -> None:
         if not device_id:
@@ -1069,38 +1431,28 @@ class StatusBarController(NSObject):
             self.virtual_status_device.hide()
         self.refresh_(None)
 
-    def set_closed_lid_awake_policy(self, policy: str | None) -> None:
-        if policy not in CLOSED_LID_AWAKE_CHOICES:
+    def set_sleep_prevention_policy(self, policy: str | None) -> None:
+        if policy not in SLEEP_PREVENTION_CHOICES:
             return
         try:
-            self.settings = self.settings.with_closed_lid_awake_policy(str(policy))
+            self.settings = self.settings.with_sleep_prevention_policy(str(policy))
             save_settings(self.settings)
         except Exception as exc:
-            self.set_settings_message(f"Could not save lid sleep setting: {exc}")
+            self.set_settings_message(f"Could not save sleep prevention setting: {exc}")
             self.settings = load_settings()
             return
 
         self.set_settings_message(
-            f"Closed-lid awake: {CLOSED_LID_AWAKE_LABELS[self.settings.closed_lid_awake_policy]}."
+            f"Sleep prevention: {SLEEP_PREVENTION_LABELS[self.settings.sleep_prevention_policy]}."
         )
-        self.sync_closed_lid_awake()
         self.refresh_settings_window()
         self.refresh_(None)
 
-    def set_terminal_app(self, app: str | None) -> None:
-        if normalize_terminal_app(app) is None:
-            return
-        try:
-            self.settings = self.settings.with_terminal_app(str(app))
-            save_settings(self.settings)
-        except Exception as exc:
-            self.set_settings_message(f"Could not save terminal app: {exc}")
-            self.settings = load_settings()
-            return
+    def set_closed_lid_awake_policy(self, policy: str | None) -> None:
+        self.set_sleep_prevention_policy(policy)
 
-        self.set_settings_message(
-            f"Sessions open in {terminal_app_label(self.settings.terminal_app)}."
-        )
+    def set_open_lid_awake_policy(self, policy: str | None) -> None:
+        self.set_sleep_prevention_policy(policy)
 
     def lid_animation_from_fields(self, kind: str) -> LedAnimationSetting | None:
         program_field = self.settings_fields.get(f"{kind}_animation_program")
@@ -1216,7 +1568,12 @@ class StatusBarController(NSObject):
         if kind == "url":
             open_url(value)
         elif kind == "terminal":
-            open_terminal_command(value, app=self.settings.terminal_app)
+            open_terminal_command(
+                value,
+                terminal_app=self.settings.session_terminal_app,
+                custom_terminal_path=self.settings.custom_terminal_path,
+                session_hints=terminal_session_hints(status),
+            )
         else:
             self.set_settings_message(f"Unknown open action for {status.display_name}.")
             return
@@ -1287,7 +1644,55 @@ class StatusBarController(NSObject):
                 )
         self.last_power_connected = plugged
 
+    def read_mac_sleep_snapshot(self) -> MacSleepSnapshot | None:
+        snapshot = read_mac_sleep_snapshot()
+        error = snapshot.error or None
+        if error != self.last_mac_sleep_error:
+            self.last_mac_sleep_error = error
+            if error:
+                log_status_bar(f"mac_sleep error: {error}")
+        self.last_mac_sleep_snapshot = snapshot
+        return snapshot
+
+    def record_status_history(
+        self,
+        mode: AgentMode,
+        state: StatusBarState,
+        battery_snapshot: BatterySnapshot | None,
+        mac_sleep_snapshot: MacSleepSnapshot | None,
+    ) -> None:
+        try:
+            record = status_history_record(
+                agent_mode=mode.value,
+                display_status=state.label,
+                battery=battery_snapshot,
+                mac_sleep=mac_sleep_snapshot,
+                lid_closed=self.last_lid_closed,
+                keep_awake_requested=bool(self.keep_awake.holding_requested),
+                keep_awake_active=bool(self.keep_awake.process_running()),
+                sleep_prevention_policy=self.settings.sleep_prevention_policy,
+                sleep_prevention_battery_safeguard_active=bool(
+                    self.battery_sleep_safeguard_active
+                ),
+                sleep_prevention_min_battery_percent=(
+                    self.settings.sleep_prevention_min_battery_percent
+                ),
+                closed_lid_awake_requested=bool(self.closed_lid_awake.last_requested),
+                closed_lid_awake_active=bool(self.closed_lid_awake.active()),
+            )
+            append_status_history_record(record)
+        except Exception as exc:
+            error = str(exc)
+            if error != self.last_status_history_error:
+                self.last_status_history_error = error
+                log_status_bar(f"status_history error: {error}")
+            return
+
+        self.last_status_history_error = None
+
     def active_led_display_kind(self, snapshot: BatterySnapshot | None) -> str:
+        if self.settings.led_display == LED_DISPLAY_CUSTOM:
+            return LED_DISPLAY_CUSTOM
         if self.settings.led_display == LED_DISPLAY_BATTERY:
             return LED_DISPLAY_BATTERY
         if snapshot is not None and time.monotonic() < self.battery_preview_until:
@@ -1448,6 +1853,8 @@ class StatusBarController(NSObject):
         device: StatusBarDevice,
         battery_snapshot: BatterySnapshot | None,
     ) -> str:
+        if device.display == LED_DISPLAY_CUSTOM:
+            return LED_DISPLAY_CUSTOM
         if device.display == LED_DISPLAY_BATTERY:
             return LED_DISPLAY_BATTERY
         if battery_snapshot is not None and time.monotonic() < self.battery_preview_until:
@@ -1498,6 +1905,9 @@ class StatusBarController(NSObject):
         if device is None:
             return
         display = self.active_led_display_kind_for_device(device, battery_snapshot)
+        if display == LED_DISPLAY_CUSTOM:
+            self.virtual_status_device.hide()
+            return
         if display == LED_DISPLAY_BATTERY and battery_snapshot is not None:
             self.virtual_status_device.set_program(
                 program_for_battery(
@@ -1557,6 +1967,10 @@ class StatusBarController(NSObject):
                 self.reset_led_controllers_for_device(device.device_id)
                 self.last_led_display_kind_by_device[device.device_id] = device_display_kind
 
+            if device_display_kind == LED_DISPLAY_CUSTOM:
+                self.device_errors.pop(device.device_id, None)
+                continue
+
             if device_display_kind == LED_DISPLAY_BATTERY and battery_snapshot is not None:
                 result = self.battery_controller_for_device(device).sync_snapshot(battery_snapshot)
                 label = (
@@ -1599,7 +2013,11 @@ class StatusBarController(NSObject):
 
         devices = [
             device for device in self.status_bar_devices()
-            if device.connected and device.device_id != VIRTUAL_DEVICE_ID
+            if (
+                device.connected
+                and device.device_id != VIRTUAL_DEVICE_ID
+                and device.display != LED_DISPLAY_CUSTOM
+            )
         ]
         if not devices:
             return
@@ -1769,9 +2187,31 @@ class StatusBarController(NSObject):
         if self.last_snapshot is not None:
             self.refresh_(None)
 
-    def sync_keep_awake(self, mode: AgentMode) -> None:
+    def sync_keep_awake(
+        self,
+        mode: AgentMode,
+        battery_snapshot: BatterySnapshot | None = None,
+    ) -> None:
+        agents_active = self.update_agent_awake_request(mode)
+        safeguard_active, safeguard_reason = sleep_prevention_battery_safeguard(
+            battery_snapshot,
+            self.settings.sleep_prevention_min_battery_percent,
+        )
+        if safeguard_active != self.battery_sleep_safeguard_active:
+            log_status_bar(
+                "sleep_battery_safeguard="
+                f"{'active' if safeguard_active else 'released'} "
+                f"{safeguard_reason}"
+            )
+        self.battery_sleep_safeguard_active = safeguard_active
+        self.battery_sleep_safeguard_reason = safeguard_reason
+        policy = self.settings.sleep_prevention_policy
+        should_hold = awake_policy_should_hold(
+            policy,
+            agents_active=agents_active,
+        ) and not safeguard_active
         was_running = self.keep_awake.process_running()
-        self.keep_awake.update(mode)
+        self.keep_awake.update_requested(should_hold, mode=mode)
         is_running = self.keep_awake.process_running()
         if was_running != is_running:
             log_status_bar(f"keep_awake={'active' if is_running else 'released'}")
@@ -1780,7 +2220,7 @@ class StatusBarController(NSObject):
             if self.last_keep_awake_error:
                 log_status_bar(f"keep_awake error: {self.last_keep_awake_error}")
 
-        self.sync_closed_lid_awake()
+        self.sync_closed_lid_awake(agents_active=agents_active)
 
         if not self.leds_enabled:
             return
@@ -1795,18 +2235,53 @@ class StatusBarController(NSObject):
             if self.last_status_read_error:
                 log_status_bar(f"sd_keepalive error: {self.last_status_read_error}")
 
-    def sync_closed_lid_awake(self) -> None:
+    def update_agent_awake_request(self, mode: AgentMode) -> bool:
+        current = time.monotonic()
+        if mode in {
+            AgentMode.WORKING,
+            AgentMode.TOOL_RUNNING,
+            AgentMode.LONG_TASK_PROGRESS,
+        }:
+            self.agent_awake_grace_until_monotonic = None
+            requested = True
+        elif mode in {
+            AgentMode.COMPLETED,
+            AgentMode.WAITING_FOR_INPUT,
+            AgentMode.BLOCKED_ERROR,
+        }:
+            if (
+                self.agent_awake_last_mode != mode
+                or self.agent_awake_grace_until_monotonic is None
+            ):
+                self.agent_awake_grace_until_monotonic = (
+                    current + self.keep_awake.grace_seconds
+                )
+            requested = current < self.agent_awake_grace_until_monotonic
+        else:
+            requested = (
+                self.agent_awake_grace_until_monotonic is not None
+                and current < self.agent_awake_grace_until_monotonic
+            )
+
+        self.agent_awake_last_mode = mode
+        self.agent_awake_requested = requested
+        return requested
+
+    def sync_closed_lid_awake(self, *, agents_active: bool | None = None) -> None:
         was_active = self.closed_lid_awake.active()
         self.closed_lid_awake.set_use_system_disable(sleep_helper_installed())
+        policy = self.settings.sleep_prevention_policy
+        if self.battery_sleep_safeguard_active:
+            policy = SLEEP_PREVENTION_NEVER
         self.closed_lid_awake.update(
-            self.settings.closed_lid_awake_policy,
-            agents_active=self.keep_awake.holding_requested,
+            policy,
+            agents_active=self.agent_awake_requested if agents_active is None else agents_active,
         )
         is_active = self.closed_lid_awake.active()
         if was_active != is_active:
             log_status_bar(
                 f"closed_lid_awake={'active' if is_active else 'released'} "
-                f"policy={self.settings.closed_lid_awake_policy}"
+                f"policy={self.settings.sleep_prevention_policy}"
             )
         if self.closed_lid_awake.last_error != self.last_closed_lid_awake_error:
             self.last_closed_lid_awake_error = self.closed_lid_awake.last_error
@@ -1837,12 +2312,20 @@ def build_menu(snapshot, state: StatusBarState, target: StatusBarController) -> 
 
     menu.addItem_(disabled_menu_item("Agents"))
 
-    statuses = recent_statuses(snapshot)
+    statuses = recent_statuses(snapshot, target.settings)
     if not statuses:
         menu.addItem_(disabled_menu_item("No recent sessions"))
     else:
+        collision_keys = session_title_collision_keys(statuses)
         for status in statuses:
-            menu.addItem_(build_session_menu_item(status, snapshot.collected_at, target))
+            menu.addItem_(
+                build_session_menu_item(
+                    status,
+                    snapshot.collected_at,
+                    target,
+                    disambiguate_title=session_title_collision_key(status) in collision_keys,
+                )
+            )
 
     menu.addItem_(NSMenuItem.separatorItem())
     menu.addItem_(disabled_menu_item("Devices"))
@@ -1852,13 +2335,9 @@ def build_menu(snapshot, state: StatusBarState, target: StatusBarController) -> 
             menu.addItem_(build_device_menu_item(device, target))
     else:
         menu.addItem_(disabled_menu_item("No devices"))
-    if SCREEN_BAR_FEATURE_ENABLED:
+    if SCREEN_BAR_FEATURE_ENABLED and not target.settings.virtual_status_device_enabled:
         virtual_toggle = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            (
-                "Add Screen Bar"
-                if not target.settings.virtual_status_device_enabled
-                else "Remove Screen Bar"
-            ),
+            "Add Screen Bar",
             "toggleVirtualStatusDevice:",
             "",
         )
@@ -1866,14 +2345,9 @@ def build_menu(snapshot, state: StatusBarState, target: StatusBarController) -> 
         menu.addItem_(virtual_toggle)
 
     menu.addItem_(NSMenuItem.separatorItem())
-    menu.addItem_(disabled_menu_item("Keep Awake With Lid Closed"))
-    for policy in CLOSED_LID_AWAKE_CHOICES:
-        menu.addItem_(build_closed_lid_awake_policy_item(policy, target))
-    if target.closed_lid_awake.last_error:
-        menu.addItem_(disabled_menu_item(f"Sleep warning: {target.closed_lid_awake.last_error}"))
-
-    menu.addItem_(NSMenuItem.separatorItem())
-    menu.addItem_(build_terminal_app_menu_item(target))
+    menu.addItem_(disabled_menu_item("Closed-Lid Sleep Prevention"))
+    for policy in SLEEP_PREVENTION_CHOICES:
+        menu.addItem_(build_sleep_prevention_policy_item(policy, target))
 
     menu.addItem_(NSMenuItem.separatorItem())
     setup = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
@@ -1903,37 +2377,15 @@ def build_menu(snapshot, state: StatusBarState, target: StatusBarController) -> 
     return menu
 
 
-def build_terminal_app_menu_item(target: StatusBarController) -> NSMenuItem:
-    selected = resolve_terminal_app(target.settings.terminal_app)
+def build_sleep_prevention_policy_item(policy: str, target: StatusBarController) -> NSMenuItem:
     item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-        f"Terminal App: {terminal_app_label(selected)}",
-        None,
-        "",
-    )
-    submenu = NSMenu.alloc().init()
-    for app in installed_terminal_apps():
-        choice = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            terminal_app_label(app),
-            "setTerminalApp:",
-            "",
-        )
-        choice.setTarget_(target)
-        choice.setRepresentedObject_(app)
-        choice.setState_(1 if app == selected else 0)
-        submenu.addItem_(choice)
-    item.setSubmenu_(submenu)
-    return item
-
-
-def build_closed_lid_awake_policy_item(policy: str, target: StatusBarController) -> NSMenuItem:
-    item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-        CLOSED_LID_AWAKE_LABELS[policy],
-        "setClosedLidAwakePolicy:",
+        SLEEP_PREVENTION_LABELS[policy],
+        "setSleepPreventionPolicy:",
         "",
     )
     item.setTarget_(target)
     item.setRepresentedObject_(policy)
-    item.setState_(1 if target.settings.closed_lid_awake_policy == policy else 0)
+    item.setState_(1 if target.settings.sleep_prevention_policy == policy else 0)
     return item
 
 
@@ -1962,9 +2414,30 @@ def build_device_menu_item(device: StatusBarDevice, target: StatusBarController)
     battery.setState_(1 if device.display == LED_DISPLAY_BATTERY else 0)
     submenu.addItem_(battery)
 
-    submenu.addItem_(NSMenuItem.separatorItem())
-    submenu.addItem_(disabled_menu_item(f"Brightness {brightness_percent(device.brightness)}%"))
-    submenu.addItem_(build_brightness_slider_item(device, target))
+    custom = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "Manual",
+        "setDeviceDisplayCustom:",
+        "",
+    )
+    custom.setTarget_(target)
+    custom.setRepresentedObject_(device.device_id)
+    custom.setState_(1 if device.display == LED_DISPLAY_CUSTOM else 0)
+    submenu.addItem_(custom)
+
+    if device.device_id != VIRTUAL_DEVICE_ID:
+        submenu.addItem_(NSMenuItem.separatorItem())
+        submenu.addItem_(disabled_menu_item(f"Brightness {brightness_percent(device.brightness)}%"))
+        submenu.addItem_(build_brightness_slider_item(device, target))
+
+    if device.device_id == VIRTUAL_DEVICE_ID:
+        submenu.addItem_(NSMenuItem.separatorItem())
+        remove_screen_bar = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "Remove Screen Bar",
+            "toggleVirtualStatusDevice:",
+            "",
+        )
+        remove_screen_bar.setTarget_(target)
+        submenu.addItem_(remove_screen_bar)
 
     if not device.connected:
         submenu.addItem_(NSMenuItem.separatorItem())
@@ -2098,6 +2571,22 @@ def choose_debug_export_path(format_name: str) -> Path | None:
     return Path(str(url.path()))
 
 
+def choose_terminal_app() -> Path | None:
+    panel = NSOpenPanel.openPanel()
+    panel.setTitle_("Choose Terminal App")
+    panel.setCanChooseFiles_(True)
+    panel.setCanChooseDirectories_(False)
+    panel.setAllowsMultipleSelection_(False)
+    if hasattr(panel, "setAllowedFileTypes_"):
+        panel.setAllowedFileTypes_(["app"])
+    if panel.runModal() != 1:
+        return None
+    url = panel.URL()
+    if url is None:
+        return None
+    return Path(str(url.path()))
+
+
 def debug_log_status_text() -> str:
     path = default_status_audit_log_path()
     try:
@@ -2118,12 +2607,610 @@ def format_byte_count(size: int) -> str:
         value /= 1024
 
 
+class StatusHistoryChartView(NSView):
+    def initWithFrame_(self, frame):
+        self = objc.super(StatusHistoryChartView, self).initWithFrame_(frame)
+        if self is None:
+            return None
+        self.records = ()
+        self.timeframe_seconds = DEFAULT_HISTORY_TIMEFRAME_SECONDS
+        return self
+
+    def setRecords_(self, records):
+        self.records = tuple(records or ())
+        self.setNeedsDisplay_(True)
+
+    def setTimeframeSeconds_(self, seconds):
+        if isinstance(seconds, (int, float)):
+            self.timeframe_seconds = float(seconds)
+        self.setNeedsDisplay_(True)
+
+    def drawRect_(self, _dirty_rect):
+        draw_status_history_chart(
+            self.bounds(),
+            getattr(self, "records", ()),
+            getattr(self, "timeframe_seconds", DEFAULT_HISTORY_TIMEFRAME_SECONDS),
+        )
+
+
+def status_history_status_text(
+    records: list[dict[str, object]],
+    timeframe_seconds: float | None = None,
+) -> str:
+    timeframe = history_timeframe_label(timeframe_seconds)
+    if not records:
+        return f"History: {timeframe} - no samples"
+
+    latest = records[-1]
+    pieces = [
+        timeframe,
+        f"{len(records)} samples",
+        f"latest {compact_history_time(latest.get('recorded_at'))}",
+    ]
+    battery = numeric_history_value(latest.get("battery_level"))
+    if battery is not None:
+        pieces.append(f"battery {battery:.0f}%")
+    charger = numeric_history_value(latest.get("charger_power_watts"))
+    if charger is not None:
+        pieces.append(f"charger {charger:.0f}W")
+    return "History: " + " - ".join(pieces)
+
+
+def compact_history_time(value: object) -> str:
+    parsed = parse_history_timestamp(value)
+    if parsed is None:
+        return "unknown"
+    return datetime.fromtimestamp(parsed, timezone.utc).astimezone().strftime("%H:%M:%S")
+
+
+def history_timeframe_label(seconds: float | None) -> str:
+    if seconds is None:
+        seconds = DEFAULT_HISTORY_TIMEFRAME_SECONDS
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        value = float(DEFAULT_HISTORY_TIMEFRAME_SECONDS)
+    for choice, label in HISTORY_TIMEFRAME_LABELS.items():
+        if abs(value - float(choice)) < 0.5:
+            return label
+    hours = max(1.0, value / 3600.0)
+    return f"Last {hours:g}h"
+
+
+def history_record_limit_for_timeframe(seconds: float | None) -> int:
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        value = float(DEFAULT_HISTORY_TIMEFRAME_SECONDS)
+    estimate = value / max(1.0, STATUS_BAR_REFRESH_SECONDS)
+    return max(
+        STATUS_BAR_HISTORY_CHART_RECORD_LIMIT,
+        int(estimate * STATUS_BAR_HISTORY_CHART_RECORD_LIMIT_MULTIPLIER)
+        + STATUS_BAR_HISTORY_CHART_RECORD_LIMIT_PADDING,
+    )
+
+
+def filter_status_history_records(
+    records: list[dict[str, object]],
+    timeframe_seconds: float | None,
+) -> list[dict[str, object]]:
+    if not records:
+        return []
+    try:
+        window = float(timeframe_seconds)
+    except (TypeError, ValueError):
+        window = float(DEFAULT_HISTORY_TIMEFRAME_SECONDS)
+    if window <= 0:
+        return list(records)
+
+    dated: list[tuple[float, dict[str, object]]] = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        timestamp = parse_history_timestamp(record.get("recorded_at"))
+        if timestamp is None:
+            continue
+        dated.append((timestamp, record))
+    if not dated:
+        return []
+
+    end = max(timestamp for timestamp, _record in dated)
+    start = end - window
+    return [record for timestamp, record in dated if timestamp >= start]
+
+
+def draw_status_history_chart(bounds, records, timeframe_seconds: float | None = None) -> None:
+    x, y, width, height = rect_parts(bounds)
+    fill_rounded_rect(x, y, width, height, 8, chart_color("#FBFBFD"))
+
+    points = history_points(records)
+    if not points:
+        draw_chart_text("No history yet", x + 18, y + height / 2 - 8, width - 36, 16)
+        return
+
+    end = max(points[-1][0], points[0][0] + 1.0)
+    try:
+        window = float(timeframe_seconds)
+    except (TypeError, ValueError):
+        window = float(DEFAULT_HISTORY_TIMEFRAME_SECONDS)
+    if window > 0:
+        start = end - max(60.0, window)
+    else:
+        start = points[0][0]
+        if end - start < 60.0:
+            end = start + 60.0
+
+    label_width = 96.0
+    value_width = 58.0
+    chart_x = x + label_width
+    chart_width = max(20.0, width - label_width - value_width - 18.0)
+    top_padding = 16.0
+    legend_height = 54.0
+    bottom_padding = legend_height + 14.0
+    rows = (
+        ("Agent", "agent"),
+        ("Battery", "battery"),
+        ("Charger", "charger"),
+        ("SidePulse", "sidepulse"),
+        ("macOS Sleep", "mac_sleep"),
+        ("Lid", "lid"),
+    )
+    row_height = (height - top_padding - bottom_padding) / len(rows)
+    for index, (label, kind) in enumerate(rows):
+        row_y = y + height - top_padding - (index + 1) * row_height
+        if index % 2 == 1:
+            fill_rect(
+                chart_x,
+                row_y + 2.0,
+                chart_width,
+                max(1.0, row_height - 4.0),
+                chart_color("#FFFFFF", 0.42),
+            )
+        fill_rect(
+            chart_x,
+            row_y + row_height / 2 - 0.5,
+            chart_width,
+            1.0,
+            chart_color("#E6E6E8"),
+        )
+        draw_chart_text(label, x + 12, row_y + row_height / 2 - 7, label_width - 18, 14)
+        if kind == "agent":
+            draw_history_segments(
+                points,
+                start,
+                end,
+                chart_x,
+                chart_width,
+                row_y + row_height * 0.33,
+                row_height * 0.34,
+                history_status_color,
+            )
+        elif kind == "battery":
+            draw_history_line(
+                points,
+                "battery_level",
+                100.0,
+                start,
+                end,
+                chart_x,
+                chart_width,
+                row_y + row_height * 0.16,
+                row_height * 0.68,
+                chart_color("#1F7AFF", 0.95),
+                chart_color("#1F7AFF", 0.09),
+            )
+            draw_current_history_value(
+                points,
+                "battery_level",
+                "%",
+                chart_x + chart_width + 8.0,
+                row_y + row_height / 2 - 7,
+                value_width - 8.0,
+            )
+        elif kind == "charger":
+            charger_max = nice_history_max(
+                numeric_history_value(record.get("charger_power_watts")) or 0.0
+                for _timestamp, record in points
+            )
+            draw_history_line(
+                points,
+                "charger_power_watts",
+                charger_max,
+                start,
+                end,
+                chart_x,
+                chart_width,
+                row_y + row_height * 0.16,
+                row_height * 0.68,
+                chart_color("#1FA463", 0.95),
+                chart_color("#1FA463", 0.08),
+            )
+            draw_current_history_value(
+                points,
+                "charger_power_watts",
+                "W",
+                chart_x + chart_width + 8.0,
+                row_y + row_height / 2 - 7,
+                value_width - 8.0,
+            )
+        elif kind == "sidepulse":
+            draw_history_segments(
+                points,
+                start,
+                end,
+                chart_x,
+                chart_width,
+                row_y + row_height * 0.33,
+                row_height * 0.34,
+                sidepulse_awake_color,
+            )
+        elif kind == "mac_sleep":
+            draw_history_segments(
+                points,
+                start,
+                end,
+                chart_x,
+                chart_width,
+                row_y + row_height * 0.33,
+                row_height * 0.34,
+                mac_sleep_color,
+            )
+        else:
+            draw_history_segments(
+                points,
+                start,
+                end,
+                chart_x,
+                chart_width,
+                row_y + row_height * 0.33,
+                row_height * 0.34,
+                lid_color,
+            )
+
+    draw_history_legend(chart_x, y + 8.0, chart_width + value_width, legend_height)
+
+
+def draw_history_line(
+    points,
+    key: str,
+    max_value: float,
+    start: float,
+    end: float,
+    x: float,
+    width: float,
+    y: float,
+    height: float,
+    line_color,
+    fill_color,
+) -> None:
+    if max_value <= 0:
+        return
+    draw_metric_grid(x, width, y, height)
+    baseline = y + 1.0
+    segments = history_line_segments(points, key, max_value, start, end, x, width, y, height)
+    for segment in segments:
+        if len(segment) == 1:
+            point_x, point_y = segment[0]
+            fill_rect(point_x - 0.5, point_y - 0.5, 1.0, 1.0, line_color)
+            continue
+        area_path = NSBezierPath.bezierPath()
+        area_path.moveToPoint_((segment[0][0], baseline))
+        for point_x, point_y in segment:
+            area_path.lineToPoint_((point_x, point_y))
+        area_path.lineToPoint_((segment[-1][0], baseline))
+        area_path.closePath()
+        fill_color.set()
+        area_path.fill()
+
+        line_path = NSBezierPath.bezierPath()
+        line_path.moveToPoint_(segment[0])
+        for point in segment[1:]:
+            line_path.lineToPoint_(point)
+        line_path.setLineWidth_(1.8)
+        line_color.set()
+        line_path.stroke()
+
+
+def draw_metric_grid(x: float, width: float, y: float, height: float) -> None:
+    for ratio, alpha in ((0.0, 0.65), (0.5, 0.42), (1.0, 0.65)):
+        fill_rect(
+            x,
+            y + height * ratio,
+            width,
+            1.0,
+            chart_color("#D9DADD", alpha),
+        )
+
+
+def history_line_segments(
+    points,
+    key: str,
+    max_value: float,
+    start: float,
+    end: float,
+    x: float,
+    width: float,
+    y: float,
+    height: float,
+) -> list[list[tuple[float, float]]]:
+    segments: list[list[tuple[float, float]]] = []
+    current: list[tuple[float, float]] = []
+    if max_value <= 0:
+        return segments
+    for timestamp, record in points:
+        value = numeric_history_value(record.get(key))
+        if value is None:
+            if current:
+                segments.append(current)
+                current = []
+            continue
+        clamped = max(0.0, min(max_value, value))
+        point_x = x_for_history_time(timestamp, start, end, x, width)
+        point_y = y + height * (clamped / max_value)
+        current.append((point_x, point_y))
+    if current:
+        segments.append(current)
+    return segments
+
+
+def draw_current_history_value(
+    points,
+    key: str,
+    suffix: str,
+    x: float,
+    y: float,
+    width: float,
+) -> None:
+    value = latest_numeric_history_value(points, key)
+    if value is None:
+        text = "-"
+    elif suffix == "%":
+        text = f"{value:.0f}%"
+    elif suffix == "W":
+        text = f"{value:.0f}W"
+    else:
+        text = f"{value:g}{suffix}"
+    draw_chart_text(text, x, y, width, 14)
+
+
+def latest_numeric_history_value(points, key: str) -> float | None:
+    for _timestamp, record in reversed(points):
+        value = numeric_history_value(record.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def nice_history_max(values) -> float:
+    peak = max((float(value) for value in values), default=0.0)
+    if peak <= 30.0:
+        return 30.0
+    for ceiling in (45.0, 60.0, 75.0, 90.0, 100.0, 140.0, 180.0, 240.0):
+        if peak <= ceiling:
+            return ceiling
+    return ((int(peak) // 50) + 1) * 50.0
+
+
+def draw_history_segments(
+    points,
+    start: float,
+    end: float,
+    x: float,
+    width: float,
+    y: float,
+    height: float,
+    color_fn,
+) -> None:
+    for index, (timestamp, record) in enumerate(points):
+        next_timestamp = points[index + 1][0] if index + 1 < len(points) else end
+        left = x_for_history_time(timestamp, start, end, x, width)
+        right = x_for_history_time(next_timestamp, start, end, x, width)
+        fill_rect(left, y, max(1.0, right - left), height, color_fn(record))
+
+
+def history_points(records) -> list[tuple[float, dict[str, object]]]:
+    points: list[tuple[float, dict[str, object]]] = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        timestamp = parse_history_timestamp(record.get("recorded_at"))
+        if timestamp is None:
+            continue
+        points.append((timestamp, record))
+    points.sort(key=lambda item: item[0])
+    return points
+
+
+def parse_history_timestamp(value: object) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def numeric_history_value(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def x_for_history_time(
+    timestamp: float,
+    start: float,
+    end: float,
+    x: float,
+    width: float,
+) -> float:
+    return x + width * ((timestamp - start) / max(1.0, end - start))
+
+
+def history_status_color(record: dict[str, object]):
+    status = " ".join(
+        str(record.get(key, "")).lower()
+        for key in ("display_status", "agent_status")
+    )
+    if "ask" in status or "waiting" in status or "blocked" in status:
+        return chart_color("#FF8A00", 0.9)
+    if "work" in status or "tool" in status or "progress" in status:
+        return chart_color("#00AEEF", 0.9)
+    if "done" in status or "complete" in status:
+        return chart_color("#22B14C", 0.9)
+    return chart_color("#A8A8A8", 0.72)
+
+
+def sidepulse_awake_color(record: dict[str, object]):
+    if record.get("sleep_prevention_battery_safeguard_active") is True:
+        return chart_color("#FF4A00", 0.9)
+    if (
+        record.get("sidepulse_keep_awake_active") is True
+        or record.get("sidepulse_closed_lid_awake_active") is True
+    ):
+        return chart_color("#7B61FF", 0.86)
+    if (
+        record.get("sidepulse_keep_awake_requested") is True
+        or record.get("sidepulse_closed_lid_awake_requested") is True
+    ):
+        return chart_color("#B7A7FF", 0.86)
+    return chart_color("#C9CDD3", 0.72)
+
+
+def mac_sleep_color(record: dict[str, object]):
+    status = str(record.get("mac_sleep_status", "")).lower()
+    if record.get("mac_sleep_prevented") is True or status == "prevented":
+        return chart_color("#FFB000", 0.88)
+    if record.get("mac_sleep_prevented") is False or status == "allowed":
+        return chart_color("#36B37E", 0.78)
+    return chart_color("#C9CDD3", 0.72)
+
+
+def lid_color(record: dict[str, object]):
+    if record.get("lid_closed") is True or record.get("lid_status") == "closed":
+        return chart_color("#FF6B00", 0.88)
+    if record.get("lid_closed") is False or record.get("lid_status") == "open":
+        return chart_color("#4AA3FF", 0.72)
+    return chart_color("#C9CDD3", 0.72)
+
+
+def history_legend_rows() -> tuple[tuple[object, ...], ...]:
+    return (
+        (
+            "Agent",
+            ("#FF8A00", "Ask"),
+            ("#00AEEF", "Working"),
+            ("#22B14C", "Done"),
+            ("#A8A8A8", "Idle"),
+            ("#1F7AFF", "Battery"),
+            ("#1FA463", "Charger"),
+        ),
+        (
+            "SidePulse",
+            ("#7B61FF", "Awake"),
+            ("#B7A7FF", "Requested"),
+            ("#FF4A00", "Safeguard"),
+            ("#C9CDD3", "Off"),
+        ),
+        (
+            "macOS",
+            ("#FFB000", "Prevented"),
+            ("#36B37E", "Allowed"),
+            ("#FF6B00", "Lid closed"),
+            ("#4AA3FF", "Lid open"),
+        ),
+    )
+
+
+def draw_history_legend(x: float, y: float, width: float, height: float) -> None:
+    rows = history_legend_rows()
+    row_height = height / max(1, len(rows))
+    for row_index, row in enumerate(rows):
+        cursor = x
+        row_y = y + height - (row_index + 1) * row_height + 2.0
+        heading = str(row[0])
+        draw_chart_text(heading, cursor, row_y, 58.0, 14.0)
+        cursor += 62.0
+        for item in row[1:]:
+            if not isinstance(item, tuple) or len(item) != 2:
+                continue
+            color, label = item
+            label_text = str(label)
+            fill_rounded_rect(
+                cursor,
+                row_y + 3.0,
+                10.0,
+                8.0,
+                2.0,
+                chart_color(str(color), 0.92),
+            )
+            draw_chart_text(label_text, cursor + 14.0, row_y, 92.0, 14.0)
+            cursor += min(108.0, max(44.0, 18.0 + len(label_text) * 6.5))
+            if cursor > x + width - 48.0:
+                break
+
+
+def fill_rounded_rect(
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    radius: float,
+    color,
+) -> None:
+    color.set()
+    path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+        ((x, y), (width, height)),
+        radius,
+        radius,
+    )
+    path.fill()
+
+
+def fill_rect(x: float, y: float, width: float, height: float, color) -> None:
+    color.set()
+    path = NSBezierPath.bezierPathWithRect_(((x, y), (width, height)))
+    path.fill()
+
+
+def draw_chart_text(text: str, x: float, y: float, width: float, height: float) -> None:
+    attrs = {
+        NSFontAttributeName: NSFont.systemFontOfSize_(11.0),
+        NSForegroundColorAttributeName: chart_color("#676767"),
+    }
+    NSString.stringWithString_(str(text)).drawInRect_withAttributes_(
+        ((x, y), (width, height)),
+        attrs,
+    )
+
+
+def chart_color(hex_color: str, alpha: float = 1.0):
+    text = hex_color.strip().lstrip("#")
+    if len(text) != 6:
+        return NSColor.colorWithCalibratedWhite_alpha_(0.5, alpha)
+    red = int(text[0:2], 16) / 255.0
+    green = int(text[2:4], 16) / 255.0
+    blue = int(text[4:6], 16) / 255.0
+    return NSColor.colorWithCalibratedRed_green_blue_alpha_(red, green, blue, alpha)
+
+
+def rect_parts(rect) -> tuple[float, float, float, float]:
+    return (
+        float(rect.origin.x),
+        float(rect.origin.y),
+        float(rect.size.width),
+        float(rect.size.height),
+    )
+
+
 def build_settings_window(target: StatusBarController) -> NSWindow:
     width = 680
-    # Grew by 70 for the opencode provider: 42 for its Agent Hooks row and 28
-    # for its Open Sessions With row. Everything from the Debug Log separator
-    # down keeps its original coordinates.
-    height = 1050
+    height = 560
     style = (
         NSWindowStyleMaskTitled
         | NSWindowStyleMaskClosable
@@ -2135,114 +3222,193 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         NSBackingStoreBuffered,
         False,
     )
-    window.setTitle_("SidePulse Agent Monitor Settings")
+    window.setTitle_("SidePulse Settings")
     window.setReleasedWhenClosed_(False)
     window.center()
     content = window.contentView()
 
-    add_label(content, "Agent Hooks", 24, 1002, 200, 24)
-    add_label(content, "Codex", 32, 960, 80, 22)
-    codex_status = add_label(content, "", 112, 960, 270, 22)
-    add_button(content, "Install", 432, 956, 90, 28, target, "installCodexHooks:")
-    add_button(content, "Uninstall", 532, 956, 100, 28, target, "uninstallCodexHooks:")
+    tab_width = width - 40
+    tab_height = height - 84
+    tab_view = NSTabView.alloc().initWithFrame_(((20, 54), (tab_width, tab_height)))
+    agents_tab = add_settings_tab(tab_view, "agents", "Agents", tab_width, tab_height)
+    devices_tab = add_settings_tab(
+        tab_view,
+        "devices",
+        "Devices & LEDs",
+        tab_width,
+        tab_height,
+    )
+    sleep_tab = add_settings_tab(
+        tab_view,
+        "lid",
+        "Lid & Sleep",
+        tab_width,
+        tab_height,
+    )
+    behavior_tab = add_settings_tab(
+        tab_view,
+        "behavior",
+        "Behavior",
+        tab_width,
+        tab_height,
+    )
+    history_tab = add_settings_tab(
+        tab_view,
+        "history",
+        "History",
+        tab_width,
+        tab_height,
+    )
+    diagnostics_tab = add_settings_tab(
+        tab_view,
+        "diagnostics",
+        "Diagnostics",
+        tab_width,
+        tab_height,
+    )
+    content.addSubview_(tab_view)
 
-    add_label(content, "Claude", 32, 918, 80, 22)
-    claude_status = add_label(content, "", 112, 918, 270, 22)
-    add_button(content, "Install", 432, 914, 90, 28, target, "installClaudeHooks:")
-    add_button(content, "Uninstall", 532, 914, 100, 28, target, "uninstallClaudeHooks:")
+    # Four providers per section instead of three, so the rows step by 30
+    # rather than 34 and still clear the separators at 256 and 80.
+    add_label(agents_tab, "Agent Hooks", 24, 398, 200, 24)
+    add_label(agents_tab, "Codex", 32, 372, 80, 22)
+    codex_status = add_label(agents_tab, "", 130, 372, 240, 22)
+    add_button(agents_tab, "Install", 400, 368, 90, 28, target, "installCodexHooks:")
+    add_button(agents_tab, "Uninstall", 500, 368, 100, 28, target, "uninstallCodexHooks:")
 
-    add_label(content, "Grok", 32, 876, 80, 22)
-    grok_status = add_label(content, "", 112, 876, 270, 22)
-    add_button(content, "Install", 432, 872, 90, 28, target, "installGrokHooks:")
-    add_button(content, "Uninstall", 532, 872, 100, 28, target, "uninstallGrokHooks:")
+    add_label(agents_tab, "Claude", 32, 342, 80, 22)
+    claude_status = add_label(agents_tab, "", 130, 342, 240, 22)
+    add_button(agents_tab, "Install", 400, 338, 90, 28, target, "installClaudeHooks:")
+    add_button(agents_tab, "Uninstall", 500, 338, 100, 28, target, "uninstallClaudeHooks:")
 
-    add_label(content, "opencode", 32, 834, 80, 22)
-    opencode_status = add_label(content, "", 112, 834, 270, 22)
-    add_button(content, "Install", 432, 830, 90, 28, target, "installOpencodeHooks:")
-    add_button(content, "Uninstall", 532, 830, 100, 28, target, "uninstallOpencodeHooks:")
+    add_label(agents_tab, "Grok", 32, 312, 80, 22)
+    grok_status = add_label(agents_tab, "", 130, 312, 240, 22)
+    add_button(agents_tab, "Install", 400, 308, 90, 28, target, "installGrokHooks:")
+    add_button(agents_tab, "Uninstall", 500, 308, 100, 28, target, "uninstallGrokHooks:")
 
-    add_separator(content, 24, 804, width - 48)
-    add_label(content, "Transcript Monitoring", 24, 770, 240, 24)
-    add_label(content, "Open Sessions With", 352, 770, 240, 24)
+    add_label(agents_tab, "opencode", 32, 282, 80, 22)
+    opencode_status = add_label(agents_tab, "", 130, 282, 240, 22)
+    add_button(agents_tab, "Install", 400, 278, 90, 28, target, "installOpencodeHooks:")
+    add_button(
+        agents_tab, "Uninstall", 500, 278, 100, 28, target, "uninstallOpencodeHooks:"
+    )
+
+    add_separator(agents_tab, 24, 256, tab_width - 48)
+    add_label(agents_tab, "Session Opening", 24, 226, 240, 24)
+    add_label(agents_tab, "Codex", 32, 194, 100, 22)
+    codex_opener = add_provider_opener_popup(agents_tab, "codex", 160, 192, target)
+    add_label(agents_tab, "Claude", 32, 164, 100, 22)
+    claude_opener = add_provider_opener_popup(agents_tab, "claude", 160, 162, target)
+    add_label(agents_tab, "Grok Sessions", 32, 134, 120, 22)
+    grok_opener = add_provider_opener_popup(agents_tab, "grok", 160, 132, target)
+    add_label(agents_tab, "opencode", 32, 104, 100, 22)
+    opencode_opener = add_provider_opener_popup(agents_tab, "opencode", 160, 102, target)
+
+    add_label(agents_tab, "Terminal App", 376, 194, 120, 22)
+    terminal_popup = add_terminal_popup(agents_tab, 376, 162, target)
+    custom_terminal_path = add_label(agents_tab, "", 376, 134, 170, 22)
+    add_button(agents_tab, "Choose...", 500, 98, 100, 28, target, "chooseSessionTerminal:")
+
+    add_separator(agents_tab, 24, 80, tab_width - 48)
+    add_label(agents_tab, "Transcript Monitoring", 24, 46, 240, 24)
     codex_transcripts = add_checkbox(
-        content,
+        agents_tab,
         "CLI fallback: Codex transcripts",
         32,
-        736,
+        14,
         260,
         24,
         target,
         "toggleCodexTranscripts:",
     )
     claude_transcripts = add_checkbox(
-        content,
+        agents_tab,
         "CLI fallback: Claude transcripts",
-        32,
-        704,
+        312,
+        14,
         260,
         24,
         target,
         "toggleClaudeTranscripts:",
     )
-    # Labels start at the section header's x and run to the popup edge: 62pt
-    # truncated "opencode" to "opencod".
-    add_label(content, "Codex", 352, 746, 70, 22)
-    codex_opener = add_provider_opener_popup(content, "codex", 424, 744, target)
-    add_label(content, "Claude", 352, 718, 70, 22)
-    claude_opener = add_provider_opener_popup(content, "claude", 424, 716, target)
-    add_label(content, "Grok", 352, 690, 70, 22)
-    grok_opener = add_provider_opener_popup(content, "grok", 424, 688, target)
-    add_label(content, "opencode", 352, 662, 70, 22)
-    opencode_opener = add_provider_opener_popup(content, "opencode", 424, 660, target)
 
-    add_separator(content, 24, 656, width - 48)
-    add_label(content, "Debug Log", 24, 622, 240, 24)
-    debug_log_status = add_label(content, "", 32, 592, 606, 22)
-    add_button(content, "Export CSV", 32, 554, 110, 28, target, "exportDebugCsv:")
-    add_button(content, "Export HTML", 152, 554, 120, 28, target, "exportDebugHtml:")
-
-    add_separator(content, 24, 534, width - 48)
-    add_label(content, "LED Display", 24, 500, 240, 24)
+    add_label(devices_tab, "LED Display", 24, 398, 240, 24)
     battery_leds = add_checkbox(
-        content,
+        devices_tab,
         "Show battery on LEDs",
         32,
-        466,
+        356,
         260,
         24,
         target,
         "setBatteryLedDisplayFromCheckbox:",
     )
     battery_power_preview = add_checkbox(
-        content,
+        devices_tab,
         "Show battery for 7s on plug/unplug",
         32,
-        434,
+        318,
         320,
         24,
         target,
         "setBatteryPowerPreviewFromCheckbox:",
     )
 
-    add_separator(content, 24, 414, width - 48)
-    add_label(content, "Lid & Sleep", 24, 380, 240, 24)
-    add_label(content, "Lid Closed", 32, 346, 120, 22)
-    add_label(content, "Duration", 520, 346, 70, 22)
-    closed_duration = add_editable_field(content, "", 590, 344, 48, 24)
-    closed_program = add_text_view(content, "", 32, 254, 606, 82)
-    add_button(content, "Preview", 32, 216, 90, 28, target, "previewLidClosedAnimation:")
-    add_button(content, "Reset", 132, 216, 90, 28, target, "resetLidClosedAnimation:")
+    add_label(sleep_tab, "Lid Closed", 24, 398, 120, 22)
+    add_label(sleep_tab, "Duration", 516, 398, 70, 22)
+    closed_duration = add_editable_field(sleep_tab, "", 588, 396, 48, 24)
+    closed_program = add_text_view(sleep_tab, "", 24, 276, 612, 110)
+    add_button(sleep_tab, "Preview", 24, 236, 90, 28, target, "previewLidClosedAnimation:")
+    add_button(sleep_tab, "Reset", 124, 236, 90, 28, target, "resetLidClosedAnimation:")
 
-    add_label(content, "Lid Open", 32, 180, 120, 22)
-    add_label(content, "Duration", 520, 180, 70, 22)
-    open_duration = add_editable_field(content, "", 590, 178, 48, 24)
-    open_program = add_text_view(content, "", 32, 88, 606, 82)
-    add_button(content, "Preview", 32, 50, 90, 28, target, "previewLidOpenAnimation:")
-    add_button(content, "Reset", 132, 50, 90, 28, target, "resetLidOpenAnimation:")
-    add_button(content, "Save Animations", 492, 50, 146, 28, target, "saveLidAnimations:")
+    add_separator(sleep_tab, 24, 210, tab_width - 48)
+    add_label(sleep_tab, "Lid Open", 24, 176, 120, 22)
+    add_label(sleep_tab, "Duration", 516, 176, 70, 22)
+    open_duration = add_editable_field(sleep_tab, "", 588, 174, 48, 24)
+    open_program = add_text_view(sleep_tab, "", 24, 54, 612, 110)
+    add_button(sleep_tab, "Preview", 24, 14, 90, 28, target, "previewLidOpenAnimation:")
+    add_button(sleep_tab, "Reset", 124, 14, 90, 28, target, "resetLidOpenAnimation:")
+    add_button(sleep_tab, "Save Animations", 490, 14, 146, 28, target, "saveLidAnimations:")
+
+    add_label(behavior_tab, "Agent List", 24, 398, 240, 24)
+    add_label(behavior_tab, "Keep last 10 sessions for", 32, 356, 180, 22)
+    retention_hours = add_editable_field(behavior_tab, "", 224, 354, 58, 24)
+    add_label(behavior_tab, "hours", 292, 356, 60, 22)
+    add_label(behavior_tab, "Idle timeout", 32, 316, 120, 22)
+    idle_minutes = add_editable_field(behavior_tab, "", 224, 314, 58, 24)
+    add_label(behavior_tab, "minutes", 292, 316, 80, 22)
+    add_separator(behavior_tab, 24, 272, tab_width - 48)
+    add_label(behavior_tab, "Sleep Prevention", 24, 238, 240, 24)
+    add_label(behavior_tab, "Let Mac sleep on battery below", 32, 196, 210, 22)
+    min_battery_percent = add_editable_field(behavior_tab, "", 260, 194, 58, 24)
+    add_label(behavior_tab, "%", 328, 196, 24, 22)
+    add_button(behavior_tab, "Save", 32, 112, 90, 28, target, "saveAgentListTiming:")
+
+    add_label(history_tab, "Status History", 24, 398, 240, 24)
+    add_label(history_tab, "Timeframe", 430, 398, 76, 22)
+    history_timeframe = add_history_timeframe_popup(history_tab, 508, 394, target)
+    history_status = add_label(history_tab, "", 32, 360, 588, 22)
+    history_chart = StatusHistoryChartView.alloc().initWithFrame_(((24, 86), (612, 250)))
+    history_tab.addSubview_(history_chart)
+    add_button(history_tab, "Refresh", 32, 42, 90, 28, target, "refreshHistoryChart:")
+    add_label(
+        history_tab,
+        "Rows: agent display, battery %, charger W, SidePulse awake, macOS sleep, lid.",
+        134,
+        46,
+        480,
+        22,
+    )
+
+    add_label(diagnostics_tab, "Debug Log", 24, 398, 240, 24)
+    debug_log_status = add_label(diagnostics_tab, "", 32, 360, 588, 22)
+    add_button(diagnostics_tab, "Export CSV", 32, 318, 110, 28, target, "exportDebugCsv:")
+    add_button(diagnostics_tab, "Export HTML", 152, 318, 120, 28, target, "exportDebugHtml:")
+    add_separator(diagnostics_tab, 24, 280, tab_width - 48)
+    add_label(diagnostics_tab, "Settings File", 24, 246, 240, 24)
+    settings_path = add_label(diagnostics_tab, "", 32, 208, 588, 22)
 
     message = add_label(content, "", 24, 22, width - 48, 22)
-    settings_path = add_label(content, "", 24, 4, width - 48, 18)
 
     target.settings_fields = {
         "codex_hook_status": codex_status,
@@ -2254,10 +3420,18 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         "claude_session_opener": claude_opener,
         "grok_session_opener": grok_opener,
         "opencode_session_opener": opencode_opener,
+        "session_terminal": terminal_popup,
+        "custom_terminal_path": custom_terminal_path,
         "closed_animation_program": closed_program,
         "closed_animation_duration": closed_duration,
         "open_animation_program": open_program,
         "open_animation_duration": open_duration,
+        "recent_session_retention_hours": retention_hours,
+        "idle_timeout_minutes": idle_minutes,
+        "sleep_prevention_min_battery_percent": min_battery_percent,
+        "status_history_timeframe": history_timeframe,
+        "status_history_status": history_status,
+        "status_history_chart": history_chart,
         "message": message,
         "settings_path": settings_path,
     }
@@ -2268,6 +3442,15 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         "battery_power_preview": battery_power_preview,
     }
     return window
+
+
+def add_settings_tab(tab_view, identifier: str, title: str, width: int, height: int):
+    item = NSTabViewItem.alloc().initWithIdentifier_(identifier)
+    item.setLabel_(title)
+    view = NSView.alloc().initWithFrame_(((0, 0), (width, height - 34)))
+    item.setView_(view)
+    tab_view.addTabViewItem_(item)
+    return view
 
 
 def add_label(parent, text: str, x: int, y: int, width: int, height: int):
@@ -2336,6 +3519,34 @@ def add_provider_opener_popup(parent, provider: str, x: int, y: int, target):
     return popup
 
 
+def add_terminal_popup(parent, x: int, y: int, target):
+    popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(
+        ((x, y), (150, 26)), False
+    )
+    popup.setTarget_(target)
+    popup.setAction_("setSessionTerminal:")
+    for terminal_app in TERMINAL_APP_CHOICES:
+        popup.addItemWithTitle_(terminal_app_menu_label(terminal_app))
+        item = popup.lastItem()
+        item.setRepresentedObject_(terminal_app)
+        item.setEnabled_(terminal_app_selectable(terminal_app))
+    parent.addSubview_(popup)
+    return popup
+
+
+def add_history_timeframe_popup(parent, x: int, y: int, target):
+    popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(
+        ((x, y), (112, 26)), False
+    )
+    popup.setTarget_(target)
+    popup.setAction_("setHistoryTimeframe:")
+    for seconds in HISTORY_TIMEFRAME_CHOICES:
+        popup.addItemWithTitle_(history_timeframe_label(seconds))
+        popup.lastItem().setRepresentedObject_(float(seconds))
+    parent.addSubview_(popup)
+    return popup
+
+
 def provider_open_actions(provider: str) -> tuple[str, ...]:
     if provider == "claude":
         return (SESSION_OPEN_VSCODE, SESSION_OPEN_APP, SESSION_OPEN_TERMINAL)
@@ -2352,20 +3563,151 @@ def default_provider_open_action(provider: str) -> str:
     return SESSION_OPEN_TERMINAL
 
 
-def provider_open_action_label(provider: str, action: str) -> str:
+def provider_open_action_label(provider: str, action: str, settings=None) -> str:
     if action == SESSION_OPEN_VSCODE:
         return "VS Code"
     if action == SESSION_OPEN_TERMINAL:
-        return "Terminal"
+        return "Resume in Terminal"
     return {"codex": "Codex", "claude": "Claude"}.get(provider, "App")
 
 
-def select_popup_action(popup, action: str) -> None:
+def refresh_provider_opener_popup(popup, provider: str, action: str, settings) -> None:
     for index in range(popup.numberOfItems()):
-        payload = popup.itemAtIndex_(index).representedObject()
+        item = popup.itemAtIndex_(index)
+        payload = item.representedObject()
         if isinstance(payload, dict) and payload.get("action") == action:
+            item.setTitle_(
+                provider_open_action_label(provider, str(payload.get("action")), settings)
+            )
+            popup.selectItemAtIndex_(index)
+        elif isinstance(payload, dict):
+            item.setTitle_(
+                provider_open_action_label(
+                    provider,
+                    str(payload.get("action")),
+                    settings,
+                )
+            )
+
+
+def refresh_terminal_popup(popup, terminal_app: str) -> None:
+    selected = normalize_terminal_app(terminal_app)
+    for index in range(popup.numberOfItems()):
+        item = popup.itemAtIndex_(index)
+        item_terminal = item.representedObject()
+        if not isinstance(item_terminal, str):
+            continue
+        item.setTitle_(terminal_app_menu_label(item_terminal))
+        item.setEnabled_(terminal_app_selectable(item_terminal) or item_terminal == selected)
+        if item_terminal == selected:
+            popup.selectItemAtIndex_(index)
+
+
+def refresh_history_timeframe_popup(popup, selected_seconds: float) -> None:
+    for index in range(popup.numberOfItems()):
+        item = popup.itemAtIndex_(index)
+        value = item.representedObject()
+        if isinstance(value, (int, float)) and abs(float(value) - selected_seconds) < 0.5:
             popup.selectItemAtIndex_(index)
             return
+
+
+def terminal_app_label(terminal_app: str) -> str:
+    return TERMINAL_APP_LABELS.get(normalize_terminal_app(terminal_app), "Terminal")
+
+
+def resume_terminal_label(settings=None) -> str:
+    return f"Resume in {resume_terminal_app_label(settings)}"
+
+
+def resume_terminal_app_label(settings=None) -> str:
+    if settings is None:
+        return "Terminal"
+    terminal = normalize_terminal_app(getattr(settings, "session_terminal_app", None))
+    if terminal == TERMINAL_APP_CUSTOM:
+        path = str(getattr(settings, "custom_terminal_path", "") or "").strip()
+        if path:
+            return custom_terminal_app_label(path)
+        return "Custom Terminal"
+    return terminal_app_label(terminal)
+
+
+def custom_terminal_app_label(path: str) -> str:
+    name = Path(path).name
+    if name.endswith(".app"):
+        return name[:-4] or "Custom Terminal"
+    return name or "Custom Terminal"
+
+
+def terminal_app_menu_label(terminal_app: str) -> str:
+    terminal = normalize_terminal_app(terminal_app)
+    label = terminal_app_label(terminal)
+    if terminal == TERMINAL_APP_CUSTOM:
+        return label
+    if terminal_app_installed(terminal):
+        return f"{label} (Installed)"
+    return f"{label} (Not Installed)"
+
+
+def terminal_app_selectable(terminal_app: str) -> bool:
+    terminal = normalize_terminal_app(terminal_app)
+    return terminal == TERMINAL_APP_CUSTOM or terminal_app_installed(terminal)
+
+
+def terminal_settings_detail(settings) -> str:
+    if settings.session_terminal_app == TERMINAL_APP_CUSTOM:
+        return settings.custom_terminal_path or "No custom terminal selected"
+    installed = [
+        terminal_app_label(spec.key)
+        for spec in TERMINAL_APP_SPECS
+        if terminal_app_installed(spec.key)
+    ]
+    return "Installed: " + ", ".join(installed or ["none detected"])
+
+
+def terminal_app_installed(
+    terminal_app: str,
+    *,
+    app_dirs: tuple[Path, ...] | None = None,
+) -> bool:
+    if normalize_terminal_app(terminal_app) == TERMINAL_APP_TERMINAL:
+        return True
+    return installed_terminal_app_path(terminal_app, app_dirs=app_dirs) is not None
+
+
+def installed_terminal_app_path(
+    terminal_app: str,
+    *,
+    app_dirs: tuple[Path, ...] | None = None,
+) -> Path | None:
+    terminal = normalize_terminal_app(terminal_app)
+    spec = terminal_app_spec(terminal)
+    if spec is None:
+        return None
+
+    for path_text in spec.system_paths:
+        path = Path(path_text).expanduser()
+        if path.exists():
+            return path
+
+    for directory in app_dirs or default_terminal_app_dirs():
+        for app_name in spec.app_names:
+            path = directory.expanduser() / app_name
+            if path.exists():
+                return path
+    return None
+
+
+def terminal_app_spec(terminal_app: str) -> TerminalAppSpec | None:
+    terminal = normalize_terminal_app(terminal_app)
+    for spec in TERMINAL_APP_SPECS:
+        if spec.key == terminal:
+            return spec
+    return None
+
+
+def default_terminal_app_dirs() -> tuple[Path, ...]:
+    return (Path("/Applications"), Path.home() / "Applications")
 
 
 def add_editable_field(parent, text: str, x: int, y: int, width: int, height: int):
@@ -2443,7 +3785,8 @@ def open_terminal_setup_command(
     command: str,
     *,
     filename: str = "install-sleep-helper.command",
-    app: str | None = None,
+    terminal_app: str = TERMINAL_APP_TERMINAL,
+    custom_terminal_path: str = "",
 ) -> Path:
     state_dir = default_state_dir()
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -2471,7 +3814,13 @@ def open_terminal_setup_command(
     )
     script_path.write_text(script, encoding="utf-8")
     script_path.chmod(0o700)
-    open_script_in_terminal(script_path, app)
+    # No session hints: the installer always wants its own window rather than
+    # being folded into whatever terminal an agent session is already using.
+    open_terminal_command(
+        shlex.quote(str(script_path)),
+        terminal_app=terminal_app,
+        custom_terminal_path=custom_terminal_path,
+    )
     return script_path
 
 
@@ -2560,6 +3909,8 @@ def device_display_name(name: str) -> str:
 def device_display_label(display: str) -> str:
     if display == LED_DISPLAY_BATTERY:
         return "Battery Level"
+    if display == LED_DISPLAY_CUSTOM:
+        return "Manual"
     return "Agent Status"
 
 
@@ -2625,9 +3976,10 @@ def build_session_menu_item(
     target: StatusBarController,
     *,
     width: float | None = None,
+    disambiguate_title: bool = False,
 ) -> NSMenuItem:
     item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-        native_session_menu_title(status),
+        native_session_menu_title(status, disambiguate=disambiguate_title),
         "openSessionPrimary:",
         "",
     )
@@ -2639,8 +3991,10 @@ def build_session_menu_item(
     return item
 
 
-def native_session_menu_title(status: AgentStatus) -> str:
+def native_session_menu_title(status: AgentStatus, *, disambiguate: bool = False) -> str:
     title, project = session_title_parts(status)
+    if disambiguate and status.session_id:
+        title = f"{title} ({status.session_id[:8]})"
     parts = [title]
     if project:
         parts.append(project)
@@ -2665,7 +4019,7 @@ def build_session_options_menu(
     for action in available_session_open_actions(status):
         add_session_open_action_item(
             menu,
-            session_open_action_label(status, action),
+            session_open_action_title(status, action, getattr(target, "settings", None)),
             status,
             action,
             target,
@@ -2692,6 +4046,12 @@ def add_session_open_action_item(
     item.setRepresentedObject_({"status": status, "action": action})
     item.setState_(1 if selected else 0)
     menu.addItem_(item)
+
+
+def session_open_action_title(status: AgentStatus, action: str, settings=None) -> str:
+    if action == SESSION_OPEN_TERMINAL:
+        return resume_terminal_label(settings)
+    return session_open_action_label(status, action)
 
 
 def session_row_icon_for_status(status: AgentStatus):
@@ -2924,10 +4284,76 @@ def build_error_menu(exc: Exception) -> NSMenu:
     return menu
 
 
-def recent_statuses(snapshot) -> list[AgentStatus]:
-    statuses = list(snapshot.statuses)
+def recent_statuses(
+    snapshot,
+    settings=None,
+    *,
+    limit: int = STATUS_BAR_SESSION_HISTORY_LIMIT,
+) -> list[AgentStatus]:
+    statuses = coalesced_menu_statuses(menu_statuses(snapshot, settings))
     statuses.sort(key=lambda status: (status.priority, -status.updated_at.timestamp()))
-    return statuses[:12]
+    return statuses[:limit]
+
+
+def menu_statuses(snapshot, settings=None) -> tuple[AgentStatus, ...]:
+    statuses = list(snapshot.statuses)
+    now = snapshot.collected_at
+    retention_seconds = (
+        settings.recent_session_retention_seconds
+        if settings is not None
+        else DEFAULT_RECENT_SESSION_RETENTION_SECONDS
+    )
+    statuses.extend(
+        status
+        for status in getattr(snapshot, "stale_statuses", ())
+        if status.mode == AgentMode.COMPLETED
+        and status.age_seconds(now) <= retention_seconds
+    )
+    return tuple(statuses)
+
+
+def session_title_collision_keys(statuses: list[AgentStatus]) -> set[tuple[str, str]]:
+    counts: dict[tuple[str, str], int] = {}
+    for status in statuses:
+        key = session_title_collision_key(status)
+        counts[key] = counts.get(key, 0) + 1
+    return {key for key, count in counts.items() if count > 1}
+
+
+def session_title_collision_key(status: AgentStatus) -> tuple[str, str]:
+    return (
+        status.provider.lower(),
+        normalized_menu_part(native_session_menu_title(status)),
+    )
+
+
+def coalesced_menu_statuses(statuses) -> list[AgentStatus]:
+    return coalesce_statuses_by_key(statuses, menu_session_coalesce_key)
+
+
+def coalesce_statuses_by_key(statuses, key_fn) -> list[AgentStatus]:
+    by_key: dict[tuple[str, ...], AgentStatus] = {}
+    passthrough: list[AgentStatus] = []
+    for status in statuses:
+        key = key_fn(status)
+        if key is None:
+            passthrough.append(status)
+            continue
+        previous = by_key.get(key)
+        if previous is None or menu_status_sort_key(status) < menu_status_sort_key(previous):
+            by_key[key] = status
+    return [*by_key.values(), *passthrough]
+
+
+def menu_session_coalesce_key(status: AgentStatus) -> tuple[str, ...] | None:
+    if not status.session_id:
+        return None
+    return ("session", status.provider.lower(), status.session_id)
+
+
+def menu_status_sort_key(status: AgentStatus) -> tuple[int, int, float]:
+    subagent_penalty = 1 if ":agent:" in status.agent_id else 0
+    return (status.priority, subagent_penalty, -status.updated_at.timestamp())
 
 
 def menu_title_for_status(status: AgentStatus, now: datetime) -> str:
@@ -3051,8 +4477,540 @@ def open_url(url: str) -> None:
         NSWorkspace.sharedWorkspace().openURL_(ns_url)
 
 
-def open_terminal_command(command: str, app: str | None = None) -> None:
-    open_command_in_terminal(command, app)
+def open_terminal_command(
+    command: str,
+    *,
+    terminal_app: str = TERMINAL_APP_TERMINAL,
+    custom_terminal_path: str = "",
+    session_hints: TerminalSessionHints | None = None,
+) -> None:
+    terminal = normalize_terminal_app(terminal_app)
+    if session_hints is not None and focus_existing_terminal_session(
+        terminal,
+        custom_terminal_path,
+        session_hints,
+    ):
+        return
+
+    launch_command = command_for_terminal_session(command, session_hints)
+    if (
+        terminal not in {TERMINAL_APP_TERMINAL, TERMINAL_APP_CUSTOM}
+        and not terminal_app_installed(terminal)
+    ):
+        open_macos_terminal_command(launch_command)
+        return
+    if terminal == TERMINAL_APP_ITERM:
+        open_iterm_command(launch_command)
+        return
+    if terminal == TERMINAL_APP_GHOSTTY:
+        open_ghostty_command(launch_command, session_hints)
+        return
+    if terminal == TERMINAL_APP_WARP:
+        open_command_script_in_terminal_app(launch_command, terminal_open_target(terminal))
+        return
+    if terminal == TERMINAL_APP_KITTY:
+        open_exec_terminal_command(launch_command, terminal_open_target(terminal))
+        return
+    if terminal == TERMINAL_APP_WEZTERM:
+        open_wezterm_command(launch_command, terminal_open_target(terminal))
+        return
+    if terminal == TERMINAL_APP_ALACRITTY:
+        open_exec_terminal_command(launch_command, terminal_open_target(terminal))
+        return
+    if terminal == TERMINAL_APP_CUSTOM:
+        open_custom_terminal_command(launch_command, custom_terminal_path)
+        return
+    open_macos_terminal_command(launch_command)
+
+
+def terminal_session_hints(status: AgentStatus) -> TerminalSessionHints:
+    title, project = session_title_parts(status)
+    label_parts = [provider_label(status.provider)]
+    if title:
+        label_parts.append(title)
+    if project:
+        label_parts.append(project)
+    return TerminalSessionHints(
+        provider=status.provider.lower(),
+        session_id=status.session_id or "",
+        cwd=status.cwd or "",
+        title=" ".join(part for part in label_parts if part).strip(),
+        match_title=title,
+    )
+
+
+def command_for_terminal_session(
+    command: str,
+    hints: TerminalSessionHints | None,
+) -> str:
+    if hints is None:
+        return command
+    title = terminal_session_title(hints)
+    if not title:
+        return command
+    return f"{terminal_title_command(title)}; {command}"
+
+
+def terminal_session_title(hints: TerminalSessionHints) -> str:
+    parts = ["SidePulse"]
+    if hints.title:
+        parts.append(hints.title)
+    if hints.session_id:
+        parts.append(f"({hints.session_id[:8]})")
+    return " ".join(parts)
+
+
+def terminal_title_command(title: str) -> str:
+    return "printf '\\033]0;%s\\007' " + shlex.quote(title)
+
+
+def terminal_session_match_terms(hints: TerminalSessionHints) -> tuple[str, ...]:
+    terms: list[str] = []
+    for term in (
+        hints.session_id,
+        hints.cwd,
+        hints.title,
+        terminal_session_title(hints),
+    ):
+        term = str(term or "").strip()
+        if term and term not in terms:
+            terms.append(term)
+    return tuple(terms)
+
+
+def focus_existing_terminal_session(
+    terminal_app: str,
+    custom_terminal_path: str,
+    hints: TerminalSessionHints,
+) -> bool:
+    terminal = normalize_terminal_app(terminal_app)
+    if terminal == TERMINAL_APP_CUSTOM:
+        terminal = terminal_app_from_custom_path(custom_terminal_path)
+    terms = terminal_session_match_terms(hints)
+    if not terms:
+        return False
+    if terminal == TERMINAL_APP_TERMINAL:
+        return focus_macos_terminal_session(terms)
+    if terminal == TERMINAL_APP_ITERM:
+        return focus_iterm_session(terms)
+    if terminal == TERMINAL_APP_GHOSTTY:
+        return focus_ghostty_session(hints)
+    return False
+
+
+def terminal_app_from_custom_path(path: str) -> str:
+    app_name = Path(path.strip()).name.casefold()
+    if app_name == "terminal.app":
+        return TERMINAL_APP_TERMINAL
+    if app_name in {"iterm.app", "iterm2.app"} or "iterm" in app_name:
+        return TERMINAL_APP_ITERM
+    if "ghost" in app_name:
+        return TERMINAL_APP_GHOSTTY
+    if "warp" in app_name:
+        return TERMINAL_APP_WARP
+    if "kitty" in app_name:
+        return TERMINAL_APP_KITTY
+    if "wezterm" in app_name:
+        return TERMINAL_APP_WEZTERM
+    if "alacritty" in app_name:
+        return TERMINAL_APP_ALACRITTY
+    return TERMINAL_APP_CUSTOM
+
+
+def focus_macos_terminal_session(terms: tuple[str, ...]) -> bool:
+    condition = applescript_contains_any(("tabTitle", "tabText"), terms)
+    script = "\n".join(
+        [
+            'tell application "Terminal"',
+            "  repeat with windowRef in windows",
+            "    repeat with tabRef in tabs of windowRef",
+            '      set tabTitle to ""',
+            '      set tabText to ""',
+            "      try",
+            "        set tabTitle to custom title of tabRef",
+            "      end try",
+            "      try",
+            "        set tabText to contents of tabRef",
+            "      end try",
+            f"      if {condition} then",
+            "        set selected tab of windowRef to tabRef",
+            "        set index of windowRef to 1",
+            "        activate",
+            '        return "1"',
+            "      end if",
+            "    end repeat",
+            "  end repeat",
+            "end tell",
+            'return "0"',
+        ]
+    )
+    return run_osascript_bool(script)
+
+
+def focus_iterm_session(terms: tuple[str, ...]) -> bool:
+    condition = applescript_contains_any(("sessionName", "sessionText"), terms)
+    script = "\n".join(
+        [
+            'tell application "iTerm"',
+            "  repeat with windowRef in windows",
+            "    repeat with tabRef in tabs of windowRef",
+            "      repeat with sessionRef in sessions of tabRef",
+            '        set sessionName to ""',
+            '        set sessionText to ""',
+            "        try",
+            "          set sessionName to name of sessionRef",
+            "        end try",
+            "        try",
+            "          set sessionText to contents of sessionRef",
+            "        end try",
+            f"        if {condition} then",
+            "          tell windowRef to select tabRef",
+            "          select sessionRef",
+            "          set index of windowRef to 1",
+            "          activate",
+            '          return "1"',
+            "        end if",
+            "      end repeat",
+            "    end repeat",
+            "  end repeat",
+            "end tell",
+            'return "0"',
+        ]
+    )
+    return run_osascript_bool(script)
+
+
+def focus_ghostty_session(hints: TerminalSessionHints) -> bool:
+    app = ghostty_application()
+    if app is None or not sb_bool(app, "isRunning"):
+        return False
+    marker_terms = terminal_session_marker_match_terms(hints)
+    if marker_terms and focus_matching_ghostty_terminal(
+        app,
+        marker_terms,
+        include_working_directory=False,
+    ):
+        return True
+    title_terms = terminal_session_title_match_terms(hints)
+    return bool(
+        title_terms
+        and focus_matching_ghostty_terminal(
+            app,
+            title_terms,
+            include_working_directory=False,
+            require_unique=True,
+        )
+    )
+
+
+def terminal_session_marker_match_terms(hints: TerminalSessionHints) -> tuple[str, ...]:
+    terms: list[str] = []
+    for term in (
+        hints.session_id,
+        hints.session_id[:8] if hints.session_id else "",
+        terminal_session_title(hints),
+        hints.title,
+    ):
+        term = str(term or "").strip()
+        if term and term not in terms:
+            terms.append(term)
+    return tuple(terms)
+
+
+def terminal_session_title_match_terms(hints: TerminalSessionHints) -> tuple[str, ...]:
+    title = str(hints.match_title or "").strip()
+    return (title,) if title else ()
+
+
+def focus_matching_ghostty_terminal(
+    app,
+    terms: tuple[str, ...],
+    *,
+    include_working_directory: bool,
+    require_unique: bool = False,
+) -> bool:
+    normalized_terms = tuple(normalize_match_text(term) for term in terms if term)
+    if not normalized_terms:
+        return False
+    matches: list[tuple[object, object, object]] = []
+    for window in sb_elements(sb_call(app, "windows")):
+        window_name = sb_text(window, "name")
+        for tab in sb_elements(sb_call(window, "tabs")):
+            tab_name = sb_text(tab, "name")
+            for terminal in sb_elements(sb_call(tab, "terminals")):
+                values = [window_name, tab_name, sb_text(terminal, "name")]
+                if include_working_directory:
+                    values.append(sb_text(terminal, "workingDirectory"))
+                if values_match_terms(values, normalized_terms):
+                    matches.append((window, tab, terminal))
+    if require_unique and len(matches) != 1:
+        return False
+    if not matches:
+        return False
+    window, tab, terminal = matches[0]
+    focus_ghostty_terminal(window, tab, terminal, app)
+    return True
+
+
+def focus_ghostty_terminal(window, tab, terminal, app) -> None:
+    sb_call(tab, "selectTab")
+    sb_call(terminal, "focus")
+    sb_call(window, "activateWindow")
+    sb_call(app, "activate")
+
+
+def values_match_terms(values: list[str], normalized_terms: tuple[str, ...]) -> bool:
+    normalized_values = [normalize_match_text(value) for value in values if value]
+    return any(
+        term in value
+        for term in normalized_terms
+        for value in normalized_values
+    )
+
+
+def normalize_match_text(value: str) -> str:
+    return str(value or "").strip().casefold()
+
+
+def applescript_contains_any(variable_names: tuple[str, ...], terms: tuple[str, ...]) -> str:
+    clauses = [
+        f"{variable_name} contains {applescript_quote(term)}"
+        for variable_name in variable_names
+        for term in terms
+    ]
+    return " or ".join(clauses) if clauses else "false"
+
+
+def open_macos_terminal_command(command: str) -> None:
+    script = "\n".join(
+        [
+            'tell application "Terminal"',
+            "  activate",
+            f"  do script {applescript_quote(command)}",
+            "end tell",
+        ]
+    )
+    run_osascript(script)
+
+
+def open_iterm_command(command: str) -> None:
+    script = "\n".join(
+        [
+            'tell application "iTerm"',
+            "  activate",
+            "  if (count of windows) = 0 then",
+            f"    create window with default profile command {applescript_quote(command)}",
+            "  else",
+            "    tell current window",
+            f"      create tab with default profile command {applescript_quote(command)}",
+            "    end tell",
+            "  end if",
+            "end tell",
+        ]
+    )
+    run_osascript(script)
+
+
+def open_ghostty_command(
+    command: str,
+    hints: TerminalSessionHints | None = None,
+) -> None:
+    if open_ghostty_command_with_scripting_bridge(command, hints):
+        return
+    open_exec_terminal_command(command, terminal_open_target(TERMINAL_APP_GHOSTTY))
+
+
+def open_ghostty_command_with_scripting_bridge(
+    command: str,
+    hints: TerminalSessionHints | None = None,
+) -> bool:
+    app = ghostty_application()
+    if app is None:
+        return False
+    try:
+        config = {
+            "command": f"/bin/zsh -lc {shlex.quote(command)}",
+            "waitAfterCommand": True,
+        }
+        if hints is not None and hints.cwd:
+            config["workingDirectory"] = hints.cwd
+        surface_config = app.newSurfaceConfigurationFrom_(config)
+        if sb_bool(app, "isRunning"):
+            if hints is not None:
+                app.newWindowWithConfiguration_(surface_config)
+            else:
+                window = sb_call(app, "frontWindow")
+                if window is None:
+                    app.newWindowWithConfiguration_(surface_config)
+                else:
+                    app.newTabIn_withConfiguration_(window, surface_config)
+        else:
+            app.newWindowWithConfiguration_(surface_config)
+        sb_call(app, "activate")
+    except Exception:
+        return False
+    return True
+
+
+def ghostty_application():
+    if SBApplication is None:
+        return None
+    app_path = installed_terminal_app_path(TERMINAL_APP_GHOSTTY)
+    if app_path is not None:
+        try:
+            return SBApplication.applicationWithURL_(
+                NSURL.fileURLWithPath_(str(app_path))
+            )
+        except Exception:
+            pass
+    try:
+        return SBApplication.applicationWithBundleIdentifier_("com.mitchellh.ghostty")
+    except Exception:
+        return None
+
+
+def sb_elements(collection) -> tuple[object, ...]:
+    if collection is None:
+        return ()
+    try:
+        return tuple(collection)
+    except TypeError:
+        pass
+    try:
+        return tuple(collection.objectAtIndex_(index) for index in range(collection.count()))
+    except Exception:
+        return ()
+
+
+def sb_call(obj, method: str):
+    try:
+        return getattr(obj, method)()
+    except Exception:
+        return None
+
+
+def sb_text(obj, method: str) -> str:
+    value = sb_call(obj, method)
+    return str(value or "")
+
+
+def sb_bool(obj, method: str) -> bool:
+    return bool(sb_call(obj, method))
+
+
+def open_custom_terminal_command(command: str, custom_terminal_path: str) -> None:
+    path = custom_terminal_path.strip()
+    if not path:
+        open_macos_terminal_command(command)
+        return
+    if path.startswith("/") and not Path(path).expanduser().exists():
+        open_macos_terminal_command(command)
+        return
+
+    app_name = Path(path).name.casefold()
+    if app_name == "terminal.app":
+        open_macos_terminal_command(command)
+        return
+    if app_name in {"iterm.app", "iterm2.app"} or "iterm" in app_name:
+        open_iterm_command(command)
+        return
+    if "warp" in app_name:
+        open_command_script_in_terminal_app(command, path)
+        return
+    if "wezterm" in app_name:
+        open_wezterm_command(command, path)
+        return
+    open_exec_terminal_command(command, path)
+
+
+def terminal_open_target(terminal_app: str) -> str:
+    terminal = normalize_terminal_app(terminal_app)
+    installed = installed_terminal_app_path(terminal)
+    if installed is not None:
+        return str(installed)
+    return terminal_app_label(terminal)
+
+
+def open_wezterm_command(command: str, app: str) -> None:
+    open_terminal_app_with_args(
+        app,
+        ["start", "--new-tab", "--", "/bin/zsh", "-lc", command],
+    )
+
+
+def open_exec_terminal_command(command: str, app: str) -> None:
+    open_terminal_app_with_args(app, ["-e", "/bin/zsh", "-lc", command])
+
+
+def open_terminal_app_with_args(app: str, app_args: list[str]) -> None:
+    args = ["/usr/bin/open", "-n"]
+    if app.startswith("/") or app.endswith(".app"):
+        args.append(app)
+    else:
+        args.extend(["-a", app])
+    args.extend(["--args", *app_args])
+    subprocess.Popen(
+        args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def open_command_script_in_terminal_app(command: str, app: str) -> None:
+    script_path = write_resume_command_script(command)
+    args = ["/usr/bin/open"]
+    if app.startswith("/") or app.endswith(".app"):
+        args.extend(["-a", app, str(script_path)])
+    else:
+        args.extend(["-a", app, str(script_path)])
+    subprocess.Popen(
+        args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def write_resume_command_script(command: str) -> Path:
+    state_dir = default_state_dir()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    script_path = state_dir / "resume-session.command"
+    script = "\n".join(
+        [
+            "#!/bin/zsh",
+            command,
+            "",
+        ]
+    )
+    script_path.write_text(script, encoding="utf-8")
+    script_path.chmod(0o700)
+    return script_path
+
+
+def run_osascript(script: str) -> None:
+    subprocess.Popen(
+        ["/usr/bin/osascript", "-e", script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def run_osascript_bool(script: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["/usr/bin/osascript", "-e", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == "1"
+
+
+def applescript_quote(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def run_status_bar() -> None:
